@@ -16,7 +16,9 @@ import videoops_api.video.VideoPreset;
 import static org.junit.jupiter.api.Assertions.*;
 import java.util.concurrent.*;
 
-
+import org.springframework.beans.factory.annotation.Autowired;
+import videoops_api.storage.S3ObjectMetadata;
+import java.time.Instant;
 
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
@@ -77,7 +79,14 @@ private JobRecoveryService recoveryService;
 @Autowired
 private JobSubmissionService submissionService;
 
+@Autowired
+private CloudJobPersistenceService cloudPersistenceService;
 
+@Autowired
+private JobOutboxRepository outboxRepository;
+
+@Autowired
+private VideoJobRepository cloudTestJobRepository;
 
 @Test
 void shouldMarkAbandonedJobsAsFailed() {
@@ -372,6 +381,70 @@ void shouldCreateOnlyOneJobForConcurrentRequests()
         executor.shutdownNow();
     }
 }
+
+
+@Test
+void shouldCreateCloudJobWithOutboxEvent() {
+
+    String objectKey =
+        "uploads/08f140e6-2bb8-4521-b9b4-e7b99abe5c16.mp4";
+
+    S3ObjectMetadata metadata =
+        new S3ObjectMetadata(
+            objectKey,
+            16568227L,
+            "video/mp4",
+            "\"test-etag\"",
+            Instant.now()
+        );
+
+    VideoJob job =
+        cloudPersistenceService.createJobWithOutbox(
+            metadata,
+            VideoPreset.VERTICAL,
+            "videoops-test-bucket"
+        );
+
+    // Verify the job was persisted
+    VideoJobEntity savedJob =
+        cloudTestJobRepository.findById(
+            job.id()
+        ).orElseThrow();
+
+    assertEquals(
+        JobStatus.PENDING,
+        savedJob.getStatus()
+    );
+
+    assertEquals(
+        objectKey,
+        savedJob.getSourceS3Key()
+    );
+
+    assertEquals(
+        16568227L,
+        savedJob.getSourceSizeBytes()
+    );
+
+    // Verify an outbox event exists
+    JobOutboxEntity event =
+        outboxRepository.findByJobId(
+            job.id()
+        ).orElseThrow();
+
+    assertEquals(
+        "RENDER_REQUESTED",
+        event.getEventType()
+    );
+
+    assertEquals(
+        OutboxStatus.PENDING,
+        event.getStatus()
+    );
+
+    assertEquals(0, event.getAttemptCount());
+}
+
 
 
 
