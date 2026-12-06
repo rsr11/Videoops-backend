@@ -1,0 +1,52 @@
+package videoops_api.workspace;
+
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.ObjectProvider;
+import videoops_api.quota.QuotaService;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import videoops_api.job.CloudJobPersistenceService;
+import videoops_api.job.VideoJob;
+import videoops_api.video.VideoPreset;
+import java.util.UUID;
+
+@Service
+@ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
+@ConditionalOnProperty(name = {"videoops.auth.enabled", "videoops.ownership.enabled"}, havingValue = "true")
+public class OwnedJobCreationService {
+    private final OwnedStorageService storage;
+    private final CloudJobPersistenceService persistence;
+    @PersistenceContext
+    private EntityManager em;
+    private final JdbcTemplate jdbc;
+    private final String bucket;
+    private final ObjectProvider<QuotaService> quota;
+
+    public OwnedJobCreationService(OwnedStorageService storage, CloudJobPersistenceService persistence,
+            JdbcTemplate jdbc, @Value("${AWS_S3_BUCKET}") String bucket, ObjectProvider<QuotaService> quota) {
+        this.storage = storage; this.persistence = persistence; this.jdbc = jdbc; this.bucket = bucket; this.quota = quota;
+    }
+
+    // The existing persistence service must join this transaction (default REQUIRED propagation).
+    // Job + outbox + owner either commit together or roll back together.
+    @Transactional
+    public VideoJob create(UUID owner, String objectKey, VideoPreset preset) {
+        quota.ifAvailable(q -> q.reserveJob(owner));
+        var source = storage.verifiedSource(owner, objectKey);
+        VideoJob job = persistence.createJobWithOutbox(source, preset, bucket);
+        em.flush();
+        int updated = jdbc.update("""
+            UPDATE render_jobs SET owner_id=?
+            WHERE id=? AND owner_id IS NULL AND source_bucket=? AND source_s3_key=?
+            """, owner,job.id(),bucket,objectKey);
+        if (updated != 1) throw new IllegalStateException("Could not assign job ownership");
+        // The legacy JPA entity has no owner field. Detach flushed state after the JDBC write.
+        em.clear();
+        return job;
+    }
+}

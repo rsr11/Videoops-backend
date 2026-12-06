@@ -20,6 +20,7 @@ public interface VideoJobRepository
         extends JpaRepository<VideoJobEntity, UUID> {
 
     
+
 @Modifying(clearAutomatically = true)
 @Query("""
     UPDATE VideoJobEntity j
@@ -27,6 +28,8 @@ public interface VideoJobRepository
         j.error = :reason,
         j.updatedAt = :updatedAt
     WHERE j.status IN :incompleteStatuses
+      AND j.sourceBucket IS NULL
+      AND j.sourceS3Key IS NULL
     """)
 int failIncompleteJobs(
     @Param("incompleteStatuses")
@@ -40,7 +43,8 @@ int failIncompleteJobs(
 
     @Param("updatedAt")
     OffsetDateTime updatedAt
-);            
+);
+            
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT j FROM VideoJobEntity j WHERE j.id = :id")
