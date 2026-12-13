@@ -64,10 +64,12 @@ public class OwnedStorageService {
     }
 
     // Ownership is checked before calling AWS. A foreign key independently enforces the same relationship.
+    @org.springframework.transaction.annotation.Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
     public S3ObjectMetadata verifiedSource(UUID owner, String key) {
         var sizes = jdbc.query("""
             SELECT expected_size_bytes FROM videoops_uploads
-            WHERE owner_id=? AND object_key=? AND bucket=?
+            WHERE owner_id=? AND object_key=? AND bucket=? AND retired_at IS NULL
+            FOR UPDATE
             """, (rs,n) -> rs.getLong(1), owner, key, bucket);
         if (sizes.isEmpty()) throw error(HttpStatus.NOT_FOUND, "Upload not found");
         HeadObjectResponse head;

@@ -53,19 +53,29 @@ public class AuthService {
         validatePassword(password);
         var users = jdbc.query("SELECT id,password_hash FROM videoops_users WHERE email=?",
             (rs, n) -> new Credentials(rs.getObject("id", UUID.class), rs.getString("password_hash")), normalize(email));
-        String hash = users.isEmpty() ? dummyHash : users.getFirst().hash();
+        String hash = users.isEmpty() || users.getFirst().hash() == null ? dummyHash : users.getFirst().hash();
         boolean matches = passwords.matches(password, hash);
-        if (users.isEmpty() || !matches) {
+        if (users.isEmpty() || users.getFirst().hash() == null || !matches) {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Invalid email or password");
         }
-        UUID id = users.getFirst().id();
+        return issueToken(users.getFirst().id(), "LOCAL");
+    }
+
+    // Package-private: called only after successful local or Google identity verification.
+    TokenResponse issueToken(UUID id, String provider) {
+        return issueToken(id, provider, null);
+    }
+
+    TokenResponse issueToken(UUID id, String provider, UUID sid) {
         Instant now = Instant.now();
         Instant expiry = now.plusSeconds(900);
-        JwtClaimsSet claims = JwtClaimsSet.builder()
+        var builder = JwtClaimsSet.builder()
             .issuer(AuthSecurityConfig.ISSUER)
             .audience(List.of(AuthSecurityConfig.AUDIENCE))
             .subject(id.toString()).issuedAt(now).expiresAt(expiry)
-            .id(UUID.randomUUID().toString()).build();
+            .id(UUID.randomUUID().toString()).claim("auth_provider", provider);
+        if (sid != null) builder.claim("sid", sid.toString());
+        JwtClaimsSet claims = builder.build();
         Jwt token = tokens.encode(JwtEncoderParameters.from(JwsHeader.with(MacAlgorithm.HS256).build(), claims));
         return new TokenResponse(token.getTokenValue(), "Bearer", 900, me(id));
     }

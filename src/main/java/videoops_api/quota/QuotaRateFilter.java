@@ -13,10 +13,16 @@ import java.io.IOException;
 // Constructed inside SecurityFilterChain, not a servlet filter bean (avoids duplicate registration).
 public class QuotaRateFilter extends OncePerRequestFilter {
     private final DatabaseRateLimiter limiter;
-    private final int login,register,workspace;
+    private final int login,register,workspace,google,session;
     public QuotaRateFilter(DatabaseRateLimiter limiter,int login,int register,int workspace){
-        if(login<1 || register<1 || workspace<1) throw new IllegalArgumentException("Rate limits must be positive");
-        this.limiter=limiter;this.login=login;this.register=register;this.workspace=workspace;
+        this(limiter,login,register,workspace,10);
+    }
+    public QuotaRateFilter(DatabaseRateLimiter limiter,int login,int register,int workspace,int google){
+        this(limiter,login,register,workspace,google,30);
+    }
+    public QuotaRateFilter(DatabaseRateLimiter limiter,int login,int register,int workspace,int google,int session){
+        if(login<1 || register<1 || workspace<1 || google<1 || session<1) throw new IllegalArgumentException("Rate limits must be positive");
+        this.limiter=limiter;this.login=login;this.register=register;this.workspace=workspace;this.google=google;this.session=session;
     }
     @Override protected void doFilterInternal(HttpServletRequest req,HttpServletResponse res,FilterChain chain)
             throws ServletException,IOException {
@@ -26,6 +32,10 @@ public class QuotaRateFilter extends OncePerRequestFilter {
             scope="login";subject=req.getRemoteAddr();limit=login;
         }else if("POST".equals(req.getMethod()) && path.equals("/api/v1/auth/register")){
             scope="register";subject=req.getRemoteAddr();limit=register;
+        }else if("POST".equals(req.getMethod()) && (path.equals("/api/v1/auth/google") || path.equals("/api/v1/auth/google/challenge"))){
+            scope="google";subject=req.getRemoteAddr();limit=google;
+        }else if("POST".equals(req.getMethod()) && (path.equals("/api/v1/auth/refresh") || path.equals("/api/v1/auth/logout"))){
+            scope="session";subject=req.getRemoteAddr();limit=session;
         }else if(path.startsWith("/api/v1/workspace/")){
             var auth=SecurityContextHolder.getContext().getAuthentication();
             if(auth!=null && auth.isAuthenticated() && auth.getPrincipal() instanceof Jwt jwt){

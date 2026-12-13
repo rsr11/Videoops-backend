@@ -69,7 +69,7 @@ public class WorkerJobProcessor {
         }
         WorkerJobInput job = maybeJob.get();
         boolean committed = false;
-        try {
+        try (WorkerStageTimer total = new WorkerStageTimer(jobId, "claimed_job_total")) {
             if (!expectedBucket.equals(job.sourceBucket())) {
                 throw new IllegalStateException("Untrusted source bucket for job " + jobId);
             }
@@ -79,22 +79,36 @@ public class WorkerJobProcessor {
                 Files.createDirectories(workRoot);
                 Path directory = Files.createTempDirectory(workRoot, "job-" + jobId + "-");
                 try {
-                    Path output = transcoder.transcode(job.sourceKey(), job.preset(), directory);
+                    Path output;
+                    try (WorkerStageTimer timer = new WorkerStageTimer(jobId, "download_convert_validate")) {
+                        output = transcoder.transcode(job.sourceKey(), job.preset(), directory);
+                        timer.success();
+                    }
                     lease.assertOwned();
-                    S3UploadedOutput uploaded = uploader.upload(
-                        jobId, job.claimToken(), job.preset(), output);
+                    S3UploadedOutput uploaded;
+                    try (WorkerStageTimer timer = new WorkerStageTimer(jobId, "s3_output_upload")) {
+                        uploaded = uploader.upload(jobId, job.claimToken(), job.preset(), output);
+                        timer.success();
+                    }
                     lease.assertOwned();
 
-                    if (!completion.complete(jobId, eventId, job.claimToken(), uploaded)) {
-                        throw new IllegalStateException("Completion rejected for job " + jobId);
+                    try (WorkerStageTimer timer = new WorkerStageTimer(jobId, "database_completion")) {
+                        if (!completion.complete(jobId, eventId, job.claimToken(), uploaded)) {
+                            throw new IllegalStateException("Completion rejected for job " + jobId);
+                        }
+                        committed = true;
+                        timer.success();
                     }
-                    committed = true;
 
                     // A failed SQS acknowledgement may be retried on redelivery;
                     // do NOT revert a committed COMPLETED job.
-                    if (!acknowledgements.acknowledgeIfCompleted(received)) {
-                        throw new IllegalStateException("Acknowledgement not confirmed for " + jobId);
+                    try (WorkerStageTimer timer = new WorkerStageTimer(jobId, "sqs_acknowledgement")) {
+                        if (!acknowledgements.acknowledgeIfCompleted(received)) {
+                            throw new IllegalStateException("Acknowledgement not confirmed for " + jobId);
+                        }
+                        timer.success();
                     }
+                    total.success();
                     return true;
                 } finally {
                     cleanup(directory);

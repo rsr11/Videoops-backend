@@ -193,3 +193,38 @@ class AuthIntegrationTest {
 
 // https://sqs.ap-south-1.amazonaws.com/432642185621/videoops-render-smoke-20261206092949
 
+
+// $env:AWS_PROFILE = "videoops-iam"
+// $env:AWS_REGION = "ap-south-1"
+// $env:AWS_SQS_QUEUE_URL = "https://sqs.ap-south-1.amazonaws.com/432642185621/videoops-render-smoke-20261206092949"
+
+// $env:SPRING_PROFILES_ACTIVE = "local"
+// $env:SERVER_ADDRESS = "127.0.0.1"
+
+// $env:VIDEOOPS_AUTH_ENABLED = "true"
+// $env:VIDEOOPS_OWNERSHIP_ENABLED = "true"
+// $env:VIDEOOPS_QUOTA_ENABLED = "true"
+
+// $env:VIDEOOPS_CLEANUP_ENABLED = "false"
+
+// .\mvnw.cmd spring-boot:run
+
+
+
+// {
+//   "Version": "2012-10-17",
+//   "Statement": [
+//     {
+//       "Sid": "CheckVideoOpsBucketVersioning",
+//       "Effect": "Allow",
+//       "Action": "s3:GetBucketVersioning",
+//       "Resource": "arn:aws:s3:::videoops-dev-432642185621-ap-south-1-an"
+//     },
+//     {
+//       "Sid": "DeleteDisposableTestUpload",
+//       "Effect": "Allow",
+//       "Action": "s3:DeleteObject",
+//       "Resource": "arn:aws:s3:::videoops-dev-432642185621-ap-south-1-an/uploads/YOUR_TEST_UUID.mp4"
+//     }
+//   ]
+// }
