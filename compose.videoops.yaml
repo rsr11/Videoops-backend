@@ -6,6 +6,15 @@ x-runtime: &runtime
   env_file:
     - path: .env
       format: raw
+
+  volumes:
+    - type: bind
+      source: ${VIDEOOPS_AWS_BRIDGE_DIR:?Set the AWS bridge directory}
+      target: /run/videoops-aws
+      read_only: true
+      bind:
+        create_host_path: false
+
   restart: "no"
   stop_grace_period: 60s
   cap_drop: [ALL]
@@ -17,12 +26,15 @@ x-runtime: &runtime
       max-file: "3"
 
 x-environment: &environment
+ x-environment: &environment
   AWS_REGION: ap-south-1
   AWS_SQS_QUEUE_URL: ${AWS_SQS_QUEUE_URL:?Set the existing smoke queue URL}
-  AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?Run the temporary credential script}
-  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?Run the temporary credential script}
-  AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:?Run the temporary credential script}
+
+  AWS_PROFILE: videoops-bridge
+  AWS_CONFIG_FILE: /run/videoops-aws/config
+  AWS_SHARED_CREDENTIALS_FILE: /run/videoops-aws/empty-credentials
   AWS_EC2_METADATA_DISABLED: "true"
+
   SPRING_DEVTOOLS_RESTART_ENABLED: "false"
   SPRING_JPA_OPEN_IN_VIEW: "false"
   VIDEOOPS_RECOVERY_ENABLED: "false"
@@ -53,8 +65,7 @@ services:
       VIDEOOPS_OWNERSHIP_ENABLED: "true"
       VIDEOOPS_QUOTA_ENABLED: "true"
       VIDEOOPS_OUTBOX_DISPATCHER_ENABLED: ${VIDEOOPS_CONTAINER_DISPATCH_ENABLED:-false}
-      VIDEOOPS_WORKER_POLLING_ENABLED: "true"
-      SPRING_MAIN_KEEPALIVE: "true"
+      VIDEOOPS_WORKER_POLLING_ENABLED: "false"
       JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=50.0 -Djava.io.tmpdir=/tmp"
     ports:
       - "127.0.0.1:8080:8080"
