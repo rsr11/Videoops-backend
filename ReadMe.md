@@ -32,6 +32,7 @@ The core FFmpeg processing engine, REST APIs, asynchronous job processing, Postg
 
 Currently working on cloud storage integration, distributed workers, and infrastructure scalability.
 
+
 ---
 
 **VideoOps — Automating Video Processing at Scale.**
