@@ -1,0 +1,36 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><title>VideoOps | Session test</title>
+<style>body{font:16px system-ui;max-width:640px;margin:60px auto;padding:20px;color:#16212e;background:#f5f7fa}main{background:white;border:1px solid #dce1e8;border-radius:12px;padding:28px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#edf1f5;padding:15px;border-radius:8px}button{padding:9px 12px;margin:6px 4px 6px 0}h1{margin-top:0}small{color:#526274}</style>
+<script src="https://accounts.google.com/gsi/client" async defer></script></head><body><main>
+<h1>VideoOps</h1><p>Google sign-in and session test · local development</p><div id="googleButton"></div><p id="status" role="status">Checking session…</p><pre id="result" hidden></pre>
+<div id="actions" hidden><button id="copy">Copy access token for Postman</button><button id="refresh">Refresh access token</button><button id="logout">Log out</button></div><button id="again" hidden>Start fresh Google sign-in</button>
+<p><small>Access JWTs live only in page memory; refresh tokens are HttpOnly cookies. Use one browser tab for testing. Concurrent refreshes can revoke the session. Logout is local to VideoOps, not your Google account.</small></p></main>
+<script>
+'use strict';
+let accessToken=null, nonce=null, busy=false;
+const $=id=>document.getElementById(id);
+async function post(path,body={}){
+  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify(body),cache:'no-store'});
+  if(!r.ok){const e=new Error('HTTP '+r.status);e.status=r.status;throw e;}return r.status===204?null:r.json();
+}
+async function exclusive(fn){if(busy)return;busy=true;for(const id of ['refresh','logout','again'])$(id).disabled=true;
+  try{await fn();}finally{busy=false;for(const id of ['refresh','logout','again'])$(id).disabled=false;}}
+function clear(){accessToken=null;$('actions').hidden=true;$('result').hidden=true;$('result').textContent='';$('googleButton').replaceChildren();$('again').hidden=false;}
+async function show(grant){accessToken=grant.accessToken;$('googleButton').replaceChildren();$('again').hidden=true;$('actions').hidden=false;$('result').textContent=JSON.stringify(grant.user,null,2);$('result').hidden=false;$('status').textContent='Signed in. Access JWT expires in '+grant.expiresIn+' seconds.';}
+async function googleSignIn(){
+  if(!window.google?.accounts?.id)throw new Error('Google script unavailable');
+  const c=await post('/api/v1/auth/google/challenge');nonce=c.nonce;$('again').hidden=true;
+  google.accounts.id.initialize({client_id:c.clientId,nonce,ux_mode:'popup',auto_select:false,callback:handleCredential});
+  $('googleButton').replaceChildren();google.accounts.id.renderButton($('googleButton'),{theme:'outline',size:'large',text:'continue_with'});$('status').textContent='Choose a Gmail account. Challenge expires in five minutes.';
+}
+async function handleCredential(r){await exclusive(async()=>{try{await show(await post('/api/v1/auth/google',{idToken:r.credential,nonce}));}catch(e){clear();$('status').textContent='Sign-in failed: '+e.message;}});}
+async function init(){await exclusive(async()=>{try{
+  if(location.origin!=='http://localhost:8080')throw new Error('Use http://localhost:8080/google-auth-test.html');
+  try{await show(await post('/api/v1/auth/refresh'));return;}catch(e){if(e.status!==401&&e.status!==403)throw e;}
+  await googleSignIn();
+}catch(e){clear();$('status').textContent='Setup failed: '+e.message;}});}
+$('refresh').onclick=()=>exclusive(async()=>{try{await show(await post('/api/v1/auth/refresh'));}catch(e){if(e.status===401){clear();$('status').textContent='Session expired or revoked. Sign in again.';}else $('status').textContent='Refresh failed: '+e.message+'; do not blindly retry after a network error.';}});
+$('logout').onclick=()=>exclusive(async()=>{try{await post('/api/v1/auth/logout');clear();window.google?.accounts?.id?.disableAutoSelect();$('status').textContent='Logged out. Previous access tokens are revoked.';}catch(e){$('status').textContent='Logout not confirmed: '+e.message;}});
+$('again').onclick=()=>exclusive(async()=>{try{await googleSignIn();}catch(e){clear();$('status').textContent='Sign-in setup failed: '+e.message;}});
+$('copy').onclick=async()=>{try{if(accessToken)await navigator.clipboard.writeText(accessToken);$('status').textContent='Copied access JWT. Keep it private.';}catch{$('status').textContent='Clipboard unavailable.';}};
+window.addEventListener('load',init);
+</script></body></html>

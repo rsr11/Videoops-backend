@@ -13,6 +13,7 @@ target/
 .springBeans
 .sts4-cache
 .env
+learning.md
 
 ### IntelliJ IDEA ###
 .idea
@@ -32,3 +33,8 @@ build/
 
 ### VS Code ###
 .vscode/
+
+
+.env
+.env.*
+!.env.example

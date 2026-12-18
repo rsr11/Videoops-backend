@@ -1,0 +1,13 @@
+# Allowlist only the inputs to the Maven build. No project-root .env, .git,
+# AWS credentials, local target directory, logs or videos are sent to build.
+**
+!pom.xml
+!src/
+!src/**
+# No test fixtures or test config are needed by -Dmaven.test.skip=true.
+src/test/
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/.aws/

@@ -1,0 +1,214 @@
+package videoops_api.workspace;
+
+import com.jayway.jsonpath.JsonPath;
+import jakarta.servlet.Filter;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
+import org.springframework.security.oauth2.jwt.*;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.context.WebApplicationContext;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.*;
+import software.amazon.awssdk.services.s3.presigner.S3Presigner;
+import videoops_api.config.AuthSecurityConfig;
+import videoops_api.job.CloudJobPersistenceService;
+import videoops_api.storage.S3ObjectMetadata;
+import videoops_api.video.VideoPreset;
+import videoops_api.worker.WorkerJobClaimService;
+import videoops_api.worker.WorkerJobCompletionService;
+import videoops_api.worker.S3UploadedOutput;
+
+import java.security.SecureRandom;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.List;
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+@SpringBootTest(properties={"videoops.auth.enabled=true", "videoops.ownership.enabled=true",
+    "server.address=127.0.0.1", "AWS_S3_BUCKET=videoops-isolation-test",
+    "videoops.outbox.dispatcher.enabled=false", "videoops.dispatch.manual.enabled=false",
+    "videoops.worker.polling.enabled=false", "videoops.storage.download.enabled=false", "videoops.jobs.query.enabled=false"})
+@ActiveProfiles("test")
+@Testcontainers
+@Import(WorkspaceIsolationIntegrationTest.FakeAws.class)
+class WorkspaceIsolationIntegrationTest {
+    static final String BUCKET="videoops-isolation-test";
+    static final String BASE="/api/v1/workspace";
+    @Container static PostgreSQLContainer postgres=new PostgreSQLContainer("postgres:17-alpine");
+    static final String SECRET=secret();
+    static String secret(){byte[] bytes=new byte[32];new SecureRandom().nextBytes(bytes);return Base64.getEncoder().encodeToString(bytes);}
+    @DynamicPropertySource static void properties(DynamicPropertyRegistry r){
+        r.add("spring.datasource.url",postgres::getJdbcUrl);r.add("spring.datasource.username",postgres::getUsername);
+        r.add("spring.datasource.password",postgres::getPassword);r.add("spring.flyway.url",postgres::getJdbcUrl);
+        r.add("spring.flyway.user",postgres::getUsername);r.add("spring.flyway.password",postgres::getPassword);
+        r.add("videoops.auth.jwt-secret-base64",()->SECRET);
+    }
+    @TestConfiguration(proxyBeanMethods=false)
+    static class FakeAws {
+        @Bean S3Client s3Client(){return mock(S3Client.class);}
+        @Bean(destroyMethod="close") S3Presigner s3Presigner(){
+            return S3Presigner.builder().region(Region.AP_SOUTH_1)
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test-access-key","test-secret-key")))
+                .build();
+        }
+    }
+    @Autowired JdbcTemplate jdbc;
+    @Autowired S3Client s3;
+    @Autowired JwtEncoder encoder;
+    @Autowired CloudJobPersistenceService persistence;
+    @Autowired OwnedJobCreationService creation;
+    @Autowired org.springframework.transaction.PlatformTransactionManager transactions;
+    @Autowired WebApplicationContext context;
+    @Autowired @Qualifier("springSecurityFilterChain") Filter security;
+    MockMvc mvc;
+    UUID a,b; String ta,tb;
+    @BeforeEach void setup() throws Exception {
+        try(var c=java.util.Objects.requireNonNull(jdbc.getDataSource()).getConnection()){
+            assertEquals(postgres.getJdbcUrl().split("\\?",2)[0],c.getMetaData().getURL().split("\\?",2)[0],"Refusing test outside isolated PostgreSQL");
+        }
+        // Unique fixtures per test; no destructive cleanup required.
+        mvc=MockMvcBuilders.webAppContextSetup(context).addFilters(security).build();
+        a=user();b=user();ta=token(a);tb=token(b);
+        reset(s3);
+        when(s3.headObject(any(HeadObjectRequest.class))).thenReturn(HeadObjectResponse.builder()
+            .contentLength(1024L).contentType("video/mp4").eTag("\"source-etag\"").build());
+    }
+    UUID user(){UUID id=UUID.randomUUID();jdbc.update("INSERT INTO videoops_users(id,email,password_hash) VALUES (?,?,?)",id,id+"@example.test","fixture-not-a-login-hash");return id;}
+    String token(UUID id){var now=Instant.now();return "Bearer "+encoder.encode(JwtEncoderParameters.from(JwsHeader.with(MacAlgorithm.HS256).build(),
+        JwtClaimsSet.builder().issuer(AuthSecurityConfig.ISSUER).audience(List.of(AuthSecurityConfig.AUDIENCE))
+            .subject(id.toString()).issuedAt(now).expiresAt(now.plusSeconds(900)).id(UUID.randomUUID().toString()).build())).getTokenValue();}
+    String upload(String bearer) throws Exception {
+        var result=mvc.perform(post(BASE+"/uploads").header("Authorization",bearer).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"sizeBytes\":1024}")).andExpect(status().isCreated())
+            .andExpect(header().string("Cache-Control","no-store"))
+            .andExpect(jsonPath("$.requiredHeaders['if-none-match'][0]").value("*"))
+            .andExpect(jsonPath("$.uploadUrl").isString()).andReturn();
+        return JsonPath.read(result.getResponse().getContentAsString(),"$.objectKey");
+    }
+    String jobBody(String key){return "{\"objectKey\":\""+key+"\",\"preset\":\"VERTICAL\"}";}
+    UUID job(String bearer,String key) throws Exception {
+        var result=mvc.perform(post(BASE+"/jobs").header("Authorization",bearer).contentType(MediaType.APPLICATION_JSON).content(jobBody(key)))
+            .andExpect(status().isCreated()).andReturn();
+        return UUID.fromString(JsonPath.read(result.getResponse().getContentAsString(),"$.id"));
+    }
+    UUID complete(String bearer) throws Exception {
+        UUID id=job(bearer,upload(bearer));
+        UUID event=jdbc.queryForObject("SELECT id FROM job_outbox WHERE job_id=?",UUID.class,id);
+        jdbc.update("UPDATE job_outbox SET status='SENT',sent_at=NOW(),locked_until=NULL WHERE id=?",event);
+        var claim=new WorkerJobClaimService(jdbc).claim(id,event).orElseThrow();
+        assertTrue(new WorkerJobCompletionService(jdbc).complete(id,event,claim.claimToken(),
+            new S3UploadedOutput(BUCKET,"outputs/"+id+"/"+claim.claimToken()+"/vertical.mp4",2048L,"\"output-etag\"")));
+        return id;
+    }
+    @Test void anonymousWorkspaceAccessIsRejected() throws Exception {
+        mvc.perform(get(BASE+"/jobs")).andExpect(status().isUnauthorized());
+        mvc.perform(post(BASE+"/uploads").contentType(MediaType.APPLICATION_JSON).content("{\"sizeBytes\":1024}")).andExpect(status().isUnauthorized());
+    }
+    @Test void uploadRegistersOwnerAndConditionalHeaders() throws Exception {
+        String key=upload(ta);
+        assertEquals(a,jdbc.queryForObject("SELECT owner_id FROM videoops_uploads WHERE object_key=?",UUID.class,key));
+        assertEquals(1024L,jdbc.queryForObject("SELECT expected_size_bytes FROM videoops_uploads WHERE object_key=?",Long.class,key));
+        verifyNoInteractions(s3);
+    }
+    @Test void oversizedUploadIsRejected() throws Exception {
+        mvc.perform(post(BASE+"/uploads").header("Authorization",ta).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"sizeBytes\":104857601}")).andExpect(status().isBadRequest());
+    }
+    @Test void ownerCanCreateJobAndOutboxAtomically() throws Exception {
+        UUID id=job(ta,upload(ta));
+        assertEquals(a,jdbc.queryForObject("SELECT owner_id FROM render_jobs WHERE id=?",UUID.class,id));
+        assertEquals("PENDING",jdbc.queryForObject("SELECT status FROM job_outbox WHERE job_id=?",String.class,id));
+        mvc.perform(get(BASE+"/jobs/"+id).header("Authorization",ta)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.jobId").value(id.toString())).andExpect(jsonPath("$.dispatchStatus").value("PENDING"));
+    }
+    @Test void anotherUsersUploadIsRejectedBeforeS3Call() throws Exception {
+        String key=upload(ta);
+        mvc.perform(post(BASE+"/jobs").header("Authorization",tb).contentType(MediaType.APPLICATION_JSON).content(jobBody(key))).andExpect(status().isNotFound());
+        verifyNoInteractions(s3);
+    }
+    @Test void unregisteredLegacyUploadIsRejected() throws Exception {
+        mvc.perform(post(BASE+"/jobs").header("Authorization",ta).contentType(MediaType.APPLICATION_JSON)
+            .content(jobBody("uploads/"+UUID.randomUUID()+".mp4"))).andExpect(status().isNotFound());
+        verifyNoInteractions(s3);
+    }
+    @Test void metadataMismatchPreventsJobCreation() throws Exception {
+        String key=upload(ta);
+        when(s3.headObject(any(HeadObjectRequest.class))).thenReturn(HeadObjectResponse.builder().contentLength(999L).contentType("video/mp4").eTag("etag").build());
+        mvc.perform(post(BASE+"/jobs").header("Authorization",ta).contentType(MediaType.APPLICATION_JSON).content(jobBody(key))).andExpect(status().isConflict());
+        assertEquals(0L,jdbc.queryForObject("SELECT COUNT(*) FROM render_jobs WHERE source_s3_key=?",Long.class,key));
+    }
+    @Test void missingS3ObjectPreventsJobCreation() throws Exception {
+        String key=upload(ta);
+        when(s3.headObject(any(HeadObjectRequest.class))).thenThrow(S3Exception.builder().statusCode(404).message("fixture").build());
+        mvc.perform(post(BASE+"/jobs").header("Authorization",ta).contentType(MediaType.APPLICATION_JSON).content(jobBody(key))).andExpect(status().isConflict());
+    }
+    @Test void listAndFilterReturnOnlyOwnersJobs() throws Exception {
+        UUID id=job(ta,upload(ta));job(tb,upload(tb));
+        mvc.perform(get(BASE+"/jobs?status=PENDING&page=0&size=10").header("Authorization",ta)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.items.length()").value(1)).andExpect(jsonPath("$.items[0].jobId").value(id.toString()));
+    }
+    @Test void otherOwnersJobStatusAndDownloadReturn404() throws Exception {
+        UUID id=complete(ta);
+        mvc.perform(get(BASE+"/jobs/"+id).header("Authorization",tb)).andExpect(status().isNotFound());
+        mvc.perform(get(BASE+"/jobs/"+id+"/download-url").header("Authorization",tb)).andExpect(status().isNotFound());
+    }
+    @Test void completedOutputCanBeDownloadedByOwnerOnly() throws Exception {
+        UUID id=complete(ta);
+        mvc.perform(get(BASE+"/jobs/"+id+"/download-url").header("Authorization",ta)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.sizeBytes").value(2048)).andExpect(jsonPath("$.downloadUrl").isString())
+            .andExpect(header().string("Cache-Control","no-store"));
+    }
+    @Test void pendingOutputCannotBeDownloaded() throws Exception {
+        UUID id=job(ta,upload(ta));
+        mvc.perform(get(BASE+"/jobs/"+id+"/download-url").header("Authorization",ta)).andExpect(status().isConflict());
+    }
+    @Test void legacyJobStaysInvisibleAndOldRoutesStayBlocked() throws Exception {
+        UUID legacy=persistence.createJobWithOutbox(new S3ObjectMetadata("uploads/"+UUID.randomUUID()+".mp4",1024L,"video/mp4","etag",Instant.now()),VideoPreset.VERTICAL,BUCKET).id();
+        mvc.perform(get(BASE+"/jobs/"+legacy).header("Authorization",ta)).andExpect(status().isNotFound());
+        mvc.perform(get(BASE+"/jobs").header("Authorization",ta)).andExpect(jsonPath("$.items.length()").value(0));
+        mvc.perform(get("/api/v1/jobs/cloud").header("Authorization",ta)).andExpect(status().isForbidden());
+        mvc.perform(get("/api/v1/storage/dev/jobs/"+legacy+"/download-url").header("Authorization",ta)).andExpect(status().isForbidden());
+    }
+    @Test void databaseRejectsCrossOwnerAssignment() throws Exception {
+        UUID id=job(ta,upload(ta));
+        assertThrows(org.springframework.dao.DataIntegrityViolationException.class,()->jdbc.update("UPDATE render_jobs SET owner_id=? WHERE id=?",b,id));
+        assertEquals(a,jdbc.queryForObject("SELECT owner_id FROM render_jobs WHERE id=?",UUID.class,id));
+    }
+    @Test void transactionRollbackRemovesJobAndOutbox() throws Exception {
+        String key=upload(ta);
+        var id=new java.util.concurrent.atomic.AtomicReference<UUID>();
+        new org.springframework.transaction.support.TransactionTemplate(transactions).executeWithoutResult(tx -> {
+            id.set(creation.create(a,key,VideoPreset.VERTICAL).id());
+            tx.setRollbackOnly();
+        });
+        assertNotNull(id.get());
+        assertEquals(0L,jdbc.queryForObject("SELECT COUNT(*) FROM render_jobs WHERE id=?",Long.class,id.get()));
+        assertEquals(0L,jdbc.queryForObject("SELECT COUNT(*) FROM job_outbox WHERE job_id=?",Long.class,id.get()));
+        assertEquals(a,jdbc.queryForObject("SELECT owner_id FROM videoops_uploads WHERE object_key=?",UUID.class,key));
+    }
+
+}

@@ -7,6 +7,7 @@ import videoops_api.video.VideoPreset;
 
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.Objects;
 import java.util.UUID;
 
 @Entity
@@ -41,6 +42,26 @@ private String idempotencyKey;
 @Column(name = "request_fingerprint", length = 64)
 private String requestFingerprint;
 
+
+@Column(name = "source_bucket", length = 255)
+private String sourceBucket;
+
+@Column(name = "source_s3_key", length = 512)
+private String sourceS3Key;
+
+@Column(name = "source_size_bytes")
+private Long sourceSizeBytes;
+
+@Column(name = "source_content_type", length = 128)
+private String sourceContentType;
+
+@Column(name = "source_etag", length = 255)
+private String sourceEtag;
+
+@Column(name = "source_verified_at")
+private OffsetDateTime sourceVerifiedAt;
+
+
 public String getIdempotencyKey() {
     return idempotencyKey;
 }
@@ -55,6 +76,64 @@ public void setIdempotencyData(
 ) {
     this.idempotencyKey = idempotencyKey;
     this.requestFingerprint = requestFingerprint;
+}
+
+
+public String getSourceBucket() {
+    return sourceBucket;
+}
+
+public String getSourceS3Key() {
+    return sourceS3Key;
+}
+
+public Long getSourceSizeBytes() {
+    return sourceSizeBytes;
+}
+
+public String getSourceContentType() {
+    return sourceContentType;
+}
+
+public String getSourceEtag() {
+    return sourceEtag;
+}
+
+public OffsetDateTime getSourceVerifiedAt() {
+    return sourceVerifiedAt;
+}
+
+
+
+
+public void attachS3Source(
+        String bucket,
+        String objectKey,
+        long sizeBytes,
+        String contentType,
+        String eTag,
+        OffsetDateTime verifiedAt
+) {
+    if (sourceS3Key != null) {
+        throw new IllegalStateException(
+            "S3 source already attached to this job"
+        );
+    }
+
+    if (sizeBytes <= 0) {
+        throw new IllegalArgumentException(
+            "Source video must not be empty"
+        );
+    }
+
+    this.sourceBucket = Objects.requireNonNull(bucket);
+    this.sourceS3Key = Objects.requireNonNull(objectKey);
+    this.sourceSizeBytes = sizeBytes;
+    this.sourceContentType =
+            Objects.requireNonNull(contentType);
+    this.sourceEtag = Objects.requireNonNull(eTag);
+    this.sourceVerifiedAt =
+            Objects.requireNonNull(verifiedAt);
 }
 
 

@@ -1,0 +1,108 @@
+name: videoops-local
+
+x-runtime: &runtime
+  image: videoops:local
+  init: true
+  env_file:
+    - path: .env
+      format: raw
+
+  volumes:
+    - type: bind
+      source: ${VIDEOOPS_AWS_BRIDGE_DIR:?Set the AWS bridge directory}
+      target: /run/videoops-aws
+      read_only: true
+      bind:
+        create_host_path: false
+
+  restart: "no"
+  stop_grace_period: 60s
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+x-environment: &environment
+ x-environment: &environment
+  AWS_REGION: ap-south-1
+  AWS_SQS_QUEUE_URL: ${AWS_SQS_QUEUE_URL:?Set the existing smoke queue URL}
+
+  AWS_PROFILE: videoops-bridge
+  AWS_CONFIG_FILE: /run/videoops-aws/config
+  AWS_SHARED_CREDENTIALS_FILE: /run/videoops-aws/empty-credentials
+  AWS_EC2_METADATA_DISABLED: "true"
+
+  SPRING_DEVTOOLS_RESTART_ENABLED: "false"
+  SPRING_JPA_OPEN_IN_VIEW: "false"
+  VIDEOOPS_RECOVERY_ENABLED: "false"
+  VIDEOOPS_DISPATCH_MANUAL_ENABLED: "false"
+  VIDEOOPS_JOBS_QUERY_ENABLED: "false"
+  VIDEOOPS_STORAGE_DOWNLOAD_ENABLED: "false"
+  VIDEOOPS_CLEANUP_ENABLED: "false"
+  VIDEOOPS_CLEANUP_DRY_RUN: "true"
+
+services:
+  api:
+    <<: *runtime
+    build:
+      context: .
+      dockerfile: Dockerfile.videoops
+    environment:
+      <<: *environment
+      SPRING_PROFILES_ACTIVE: local
+      SPRING_MAIN_WEB_APPLICATION_TYPE: servlet
+      SPRING_FLYWAY_ENABLED: "true"
+      SERVER_ADDRESS: 0.0.0.0
+      SERVER_PORT: "8080"
+      SERVER_FORWARD_HEADERS_STRATEGY: none
+      VIDEOOPS_DEPLOYMENT_LOCAL_CONTAINER: "true"
+      VIDEOOPS_AUTH_ENABLED: "true"
+      VIDEOOPS_AUTH_GOOGLE_ENABLED: "true"
+      VIDEOOPS_AUTH_SESSIONS_ENABLED: "true"
+      VIDEOOPS_OWNERSHIP_ENABLED: "true"
+      VIDEOOPS_QUOTA_ENABLED: "true"
+      VIDEOOPS_OUTBOX_DISPATCHER_ENABLED: ${VIDEOOPS_CONTAINER_DISPATCH_ENABLED:-false}
+      VIDEOOPS_WORKER_POLLING_ENABLED: "false"
+      JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=50.0 -Djava.io.tmpdir=/tmp"
+    ports:
+      - "127.0.0.1:8080:8080"
+    mem_limit: 768m
+    cpus: 1.0
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, --max-time, "5", http://127.0.0.1:8080/actuator/health]
+      interval: 30s
+      timeout: 8s
+      retries: 5
+      start_period: 90s
+
+  worker:
+    <<: *runtime
+    stop_grace_period: 600s
+    profiles: [worker]
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      <<: *environment
+      SPRING_LIFECYCLE_TIMEOUT_PER_SHUTDOWN_PHASE: "540s"
+      SPRING_PROFILES_ACTIVE: worker
+      SPRING_MAIN_WEB_APPLICATION_TYPE: none
+      # API applies Flyway before worker startup.
+      SPRING_FLYWAY_ENABLED: "false"
+      VIDEOOPS_DEPLOYMENT_LOCAL_CONTAINER: "false"
+      VIDEOOPS_AUTH_ENABLED: "false"
+      VIDEOOPS_AUTH_GOOGLE_ENABLED: "false"
+      VIDEOOPS_AUTH_SESSIONS_ENABLED: "false"
+      # Override shared dev .env authentication secrets in the worker.
+      GOOGLE_CLIENT_ID: ""
+      VIDEOOPS_JWT_SECRET_BASE64: ""
+      VIDEOOPS_OWNERSHIP_ENABLED: "false"
+      VIDEOOPS_QUOTA_ENABLED: "false"
+      VIDEOOPS_OUTBOX_DISPATCHER_ENABLED: "false"
+      VIDEOOPS_WORKER_POLLING_ENABLED: ${VIDEOOPS_CONTAINER_WORKER_POLLING_ENABLED:-false}
+      JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=25.0 -Djava.io.tmpdir=/tmp"
+    mem_limit: 2g
+    cpus: 2.0
