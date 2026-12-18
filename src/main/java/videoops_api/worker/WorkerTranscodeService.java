@@ -13,6 +13,7 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Objects;
+import java.util.UUID;
 
 @Service
 @Profile("worker")
@@ -33,11 +34,13 @@ public class WorkerTranscodeService {
     }
 
     public Path transcode(
+            UUID jobId,
             String objectKey,
             VideoPreset preset,
             Path workDirectory
     ) throws IOException, InterruptedException {
 
+        Objects.requireNonNull(jobId);
         Objects.requireNonNull(preset);
         Objects.requireNonNull(workDirectory);
 
@@ -57,14 +60,30 @@ public class WorkerTranscodeService {
         }
 
         try {
+
             // 1. Download original from S3
-            downloader.download(objectKey, input);
+            try (WorkerStageTimer timer =
+                     new WorkerStageTimer(jobId, "s3_source_download")) {
+
+                downloader.download(objectKey, input);
+                timer.success();
+            }
 
             // 2. Convert using existing FFmpeg engine
-            converter.convert(input, output, preset);
+            try (WorkerStageTimer timer =
+                     new WorkerStageTimer(jobId, "ffmpeg_conversion")) {
+
+                converter.convert(input, output, preset);
+                timer.success();
+            }
 
             // 3. Validate using existing FFprobe service
-            validator.validate(output, preset);
+            try (WorkerStageTimer timer =
+                     new WorkerStageTimer(jobId, "ffprobe_validation")) {
+
+                validator.validate(output, preset);
+                timer.success();
+            }
 
             // 4. Original is no longer needed
             Files.deleteIfExists(input);
@@ -76,7 +95,6 @@ public class WorkerTranscodeService {
                  InterruptedException |
                  RuntimeException e) {
 
-            // Remove incomplete worker files
             cleanup(input, e);
             cleanup(output, e);
 

@@ -105,11 +105,12 @@ class WorkerJobProcessorTest {
             .thenReturn(Optional.of(job));
 
         when(transcoder.transcode(
+            eq(jobId),
             eq(KEY),
             eq(VideoPreset.VERTICAL),
             any(Path.class)
         )).thenAnswer(invocation -> {
-            Path directory = invocation.getArgument(2);
+            Path directory = invocation.getArgument(3);
             Path output = directory.resolve("rendered.mp4");
             Files.writeString(output, "converted-video");
             return output;
@@ -159,6 +160,7 @@ class WorkerJobProcessorTest {
         order.verify(claims).claim(jobId, eventId);
         order.verify(heartbeats).start(jobId, job.claimToken());
         order.verify(transcoder).transcode(
+            eq(jobId),
             eq(KEY),
             eq(VideoPreset.VERTICAL),
             any(Path.class)
@@ -209,11 +211,12 @@ class WorkerJobProcessorTest {
             .thenReturn(Optional.of(job));
 
         when(transcoder.transcode(
+            eq(jobId),
             eq(KEY),
             eq(VideoPreset.VERTICAL),
             any(Path.class)
         )).thenAnswer(invocation -> {
-            Path directory = invocation.getArgument(2);
+            Path directory = invocation.getArgument(3);
             Files.writeString(directory.resolve("original.mp4"), "partial-input");
             Files.writeString(directory.resolve("rendered.mp4"), "partial-output");
             throw new IOException("FFmpeg failed");

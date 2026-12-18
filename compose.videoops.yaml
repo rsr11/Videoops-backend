@@ -80,12 +80,14 @@ services:
 
   worker:
     <<: *runtime
+    stop_grace_period: 600s
     profiles: [worker]
     depends_on:
       api:
         condition: service_healthy
     environment:
       <<: *environment
+      SPRING_LIFECYCLE_TIMEOUT_PER_SHUTDOWN_PHASE: "540s"
       SPRING_PROFILES_ACTIVE: worker
       SPRING_MAIN_WEB_APPLICATION_TYPE: none
       # API applies Flyway before worker startup.

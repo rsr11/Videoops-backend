@@ -81,7 +81,12 @@ public class WorkerJobProcessor {
                 try {
                     Path output;
                     try (WorkerStageTimer timer = new WorkerStageTimer(jobId, "download_convert_validate")) {
-                        output = transcoder.transcode(job.sourceKey(), job.preset(), directory);
+                        output = transcoder.transcode(
+    jobId,
+    job.sourceKey(),
+    job.preset(),
+    directory
+);
                         timer.success();
                     }
                     lease.assertOwned();
