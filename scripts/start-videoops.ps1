@@ -1,4 +1,10 @@
 
+param(
+    [ValidateNotNullOrEmpty()]
+    [ValidatePattern('\Aghcr\.io/rsr11/videoops-backend@sha256:[0-9a-f]{64}\z')]
+    [string]$RegistryImage
+)
+
 $ErrorActionPreference = 'Stop'
 
 Set-Location (Split-Path $PSScriptRoot -Parent)
@@ -10,6 +16,15 @@ docker info --format '{{.ServerVersion}}'
 
 if ($LASTEXITCODE -ne 0) {
     throw 'Start Docker Desktop first.'
+}
+
+$imageOptions = @()
+if ($RegistryImage) {
+    $expectedId = docker image inspect --format '{{.Id}}' $RegistryImage
+    if ($LASTEXITCODE -ne 0 -or -not $expectedId) {
+        throw "Image unavailable. Pull it first with docker pull $RegistryImage"
+    }
+    $imageOptions = @('--no-build', '--pull', 'never')
 }
 
 # 2. Initialize environment
@@ -124,22 +139,43 @@ $c = @(
     '-f', 'compose.videoops.yaml'
 )
 
-docker compose @c --profile worker config --quiet
+$previousImage = $env:VIDEOOPS_RUNTIME_IMAGE
+try {
+    $env:VIDEOOPS_RUNTIME_IMAGE = 'videoops:local'
+    if ($RegistryImage) {
+        $env:VIDEOOPS_RUNTIME_IMAGE = $RegistryImage
+    }
+    docker compose @c --profile worker config --quiet
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Docker Compose validation failed.'
+    }
 
-if ($LASTEXITCODE -ne 0) {
-    throw 'Docker Compose validation failed.'
+    # 6. Start containers
+    Write-Host "[6/6] Starting VideoOps with $env:VIDEOOPS_RUNTIME_IMAGE" -ForegroundColor Cyan
+    docker compose @c --profile worker up -d --wait --wait-timeout 180 @imageOptions
+    if ($LASTEXITCODE -ne 0) {
+        throw 'VideoOps startup failed.'
+    }
+
+    if ($RegistryImage) {
+        foreach ($service in @('api', 'worker')) {
+            $containerId = docker compose @c --profile worker ps -q $service
+            if ($LASTEXITCODE -ne 0 -or -not $containerId) {
+                throw "No running container found for $service."
+            }
+            $actualId = docker inspect --format '{{.Image}}' $containerId
+            if ($LASTEXITCODE -ne 0 -or $actualId -ne $expectedId) {
+                throw "Image verification failed for $service."
+            }
+            Write-Host "Verified $service image $actualId" -ForegroundColor Green
+        }
+    }
+    docker compose @c --profile worker ps -a
+    if ($LASTEXITCODE -ne 0) { throw 'Could not check container status.' }
 }
-
-# 6. Start containers
-Write-Host '[6/6] Starting VideoOps...' -ForegroundColor Cyan
-
-docker compose @c --profile worker up -d --wait --wait-timeout 180
-
-if ($LASTEXITCODE -ne 0) {
-    throw 'VideoOps startup failed.'
+finally {
+    $env:VIDEOOPS_RUNTIME_IMAGE = $previousImage
 }
-
-docker compose @c --profile worker ps -a
 
 Write-Host ''
 Write-Host 'VideoOps containers started!' -ForegroundColor Green

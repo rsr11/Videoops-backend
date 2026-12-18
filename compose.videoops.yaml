@@ -1,7 +1,7 @@
 name: videoops-local
 
 x-runtime: &runtime
-  image: videoops:local
+  image: "${VIDEOOPS_RUNTIME_IMAGE:-videoops:local}"
   init: true
   env_file:
     - path: .env
@@ -26,7 +26,6 @@ x-runtime: &runtime
       max-file: "3"
 
 x-environment: &environment
- x-environment: &environment
   AWS_REGION: ap-south-1
   AWS_SQS_QUEUE_URL: ${AWS_SQS_QUEUE_URL:?Set the existing smoke queue URL}
 
