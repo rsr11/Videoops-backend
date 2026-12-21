@@ -91,6 +91,7 @@ public class AuthSecurityConfig {
                     a.requestMatchers(HttpMethod.GET, "/google-auth-test.html").permitAll();
                     a.requestMatchers(HttpMethod.POST, "/api/v1/auth/google/challenge", "/api/v1/auth/google").permitAll();
                     if(sessionsEnabled) a.requestMatchers(HttpMethod.POST,"/api/v1/auth/refresh","/api/v1/auth/logout").permitAll();
+                    if(sessionsEnabled) a.requestMatchers(HttpMethod.POST,"/api/v1/auth/logout-all").authenticated();
                 } else {
                     a.requestMatchers(HttpMethod.POST, "/api/v1/auth/register", "/api/v1/auth/login").permitAll();
                 }
@@ -100,6 +101,7 @@ public class AuthSecurityConfig {
                 a.requestMatchers(HttpMethod.POST, "/api/v1/workspace/uploads", "/api/v1/workspace/jobs").authenticated();
                 a.requestMatchers(HttpMethod.GET, "/api/v1/workspace/jobs", "/api/v1/workspace/jobs/{jobId}",
                     "/api/v1/workspace/jobs/{jobId}/download-url").authenticated();
+                a.requestMatchers(HttpMethod.DELETE, "/api/v1/workspace/jobs/{jobId}").authenticated();
             }
             if (enabled && ownershipEnabled && quotaEnabled) a.requestMatchers(HttpMethod.GET,"/api/v1/workspace/usage").authenticated();
             // Old job/storage routes stay denied, even for authenticated users.
