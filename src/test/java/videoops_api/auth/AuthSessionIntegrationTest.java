@@ -223,4 +223,78 @@ class AuthSessionIntegrationTest {
         me(new Grant(jwt,g.refresh())).andExpect(status().isUnauthorized());
         Grant rotated=rotate(g);me(rotated).andExpect(status().isOk());
     }
+
+    // ---- Sign out everywhere (feature 3) ----
+    static final String LOGOUT_ALL="/api/v1/auth/logout-all";
+    ResultActions logoutAll(Grant g,String origin) throws Exception {
+        var req=post(LOGOUT_ALL).contentType(MediaType.APPLICATION_JSON).content("{}");
+        if(g!=null)req.header("Authorization","Bearer "+g.access());
+        if(origin!=null)req.header("Origin",origin);
+        return mvc.perform(req);
+    }
+    @Test void logoutAllRevokesEverySessionOfTheUser() throws Exception {
+        String sub=subject(),email=email();
+        Grant laptop=login(sub,email),phone=login(sub,email),phoneRotated=rotate(phone);
+        assertNotEquals(sid(laptop),sid(phone));
+        logoutAll(laptop,ORIGIN).andExpect(status().isNoContent())
+            .andExpect(header().string("Cache-Control","no-store"))
+            .andExpect(header().string("Set-Cookie",org.hamcrest.Matchers.containsString("Max-Age=0")));
+        // Access tokens die at once (sid check), not after their 15-minute expiry.
+        me(laptop).andExpect(status().isUnauthorized());me(phone).andExpect(status().isUnauthorized());me(phoneRotated).andExpect(status().isUnauthorized());
+        session(REFRESH,laptop.refresh(),ORIGIN).andExpect(status().isUnauthorized());
+        session(REFRESH,phoneRotated.refresh(),ORIGIN).andExpect(status().isUnauthorized());
+        assertEquals(List.of("LOGOUT_ALL","LOGOUT_ALL"),jdbc.queryForList(
+            "SELECT revoke_reason FROM videoops_auth_sessions WHERE id IN (?,?) ORDER BY id",String.class,sid(laptop),sid(phone)));
+    }
+    @Test void logoutAllLeavesOtherUsersSignedIn() throws Exception {
+        Grant mine=login(),other=login();
+        logoutAll(mine,ORIGIN).andExpect(status().isNoContent());
+        me(other).andExpect(status().isOk());
+        Grant rotated=rotate(other);me(rotated).andExpect(status().isOk());
+        assertNull(jdbc.queryForObject("SELECT revoke_reason FROM videoops_auth_sessions WHERE id=?",String.class,sid(other)));
+    }
+    @Test void logoutAllKeepsEarlierRevokeReasons() throws Exception {
+        String sub=subject(),email=email();
+        Grant old=login(sub,email),current=login(sub,email);
+        session(LOGOUT,old.refresh(),ORIGIN).andExpect(status().isNoContent());
+        logoutAll(current,ORIGIN).andExpect(status().isNoContent());
+        assertEquals("LOGOUT",jdbc.queryForObject("SELECT revoke_reason FROM videoops_auth_sessions WHERE id=?",String.class,sid(old)));
+        assertEquals("LOGOUT_ALL",jdbc.queryForObject("SELECT revoke_reason FROM videoops_auth_sessions WHERE id=?",String.class,sid(current)));
+    }
+    @Test void logoutAllRequiresAccessToken() throws Exception {
+        Grant g=login();
+        logoutAll(null,ORIGIN).andExpect(status().isUnauthorized());
+        mvc.perform(post(LOGOUT_ALL).header("Origin",ORIGIN).header("Authorization","Bearer not-a-jwt")
+            .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isUnauthorized());
+        // The refresh cookie alone is not enough.
+        session(LOGOUT_ALL,g.refresh(),ORIGIN).andExpect(status().isUnauthorized());
+        me(g).andExpect(status().isOk());
+    }
+    @Test void logoutAllRejectsWrongOrMissingOrigin() throws Exception {
+        Grant g=login();
+        logoutAll(g,"https://wrong.example").andExpect(status().isForbidden());
+        logoutAll(g,null).andExpect(status().isForbidden());
+        me(g).andExpect(status().isOk());
+    }
+    @Test void secondLogoutAllWithRevokedTokenIsRejected() throws Exception {
+        Grant g=login();
+        logoutAll(g,ORIGIN).andExpect(status().isNoContent());
+        logoutAll(g,ORIGIN).andExpect(status().isUnauthorized());
+    }
+    @Test void userCanSignInAgainAfterLogoutAll() throws Exception {
+        String sub=subject(),email=email();
+        Grant before=login(sub,email);
+        logoutAll(before,ORIGIN).andExpect(status().isNoContent());
+        Grant after=login(sub,email);
+        me(after).andExpect(status().isOk());me(before).andExpect(status().isUnauthorized());
+    }
+    @Test void logoutAllIsRateLimitedLikeOtherSessionEndpoints() throws Exception {
+        Grant g=login();jdbc.update("""
+            INSERT INTO videoops_rate_windows(scope,subject,window_start,hits)
+            SELECT 'session','127.0.0.1',floor(extract(epoch FROM clock_timestamp())/60)::bigint+n,30
+            FROM generate_series(0,1) n ON CONFLICT(scope,subject,window_start) DO UPDATE SET hits=30
+            """);
+        logoutAll(g,ORIGIN).andExpect(status().isTooManyRequests()).andExpect(header().string("Retry-After","60"));
+        me(g).andExpect(status().isOk());
+    }
 }
