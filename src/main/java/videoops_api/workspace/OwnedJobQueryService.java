@@ -1,5 +1,6 @@
 package videoops_api.workspace;
 
+import videoops_api.job.FailureCode;
 import videoops_api.job.JobStatus;
 
 import org.springframework.beans.factory.annotation.Value;
@@ -22,7 +23,7 @@ public class OwnedJobQueryService {
     private static final String SELECT = """
         SELECT j.id, j.preset, j.status, j.created_at, j.updated_at,
                j.source_size_bytes, j.output_bucket, j.output_s3_key,
-               j.output_size_bytes, j.worker_attempt_count,
+               j.output_size_bytes, j.worker_attempt_count, j.failure_code,
                o.status AS dispatch_status, u.original_file_name
         FROM render_jobs j
         LEFT JOIN videoops_uploads u
@@ -76,20 +77,27 @@ public class OwnedJobQueryService {
                 && outputSize != null && outputSize > 0 && key != null
                 && key.matches("outputs/" + id + "/[0-9a-f]{8}-[0-9a-f]{4}-"
                     + "[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/(vertical|square|landscape)\\.mp4");
+            // Only the safe code/message is exposed; render_jobs.error stays internal.
+            FailureCode failure = status == JobStatus.FAILED
+                ? FailureCode.fromStored(rs.getString("failure_code")) : null;
             return new CloudJobResponse(id, rs.getString("preset"), status,
                 rs.getString("dispatch_status"), rs.getInt("worker_attempt_count"),
                 rs.getObject("created_at", OffsetDateTime.class),
                 rs.getObject("updated_at", OffsetDateTime.class),
                 rs.getObject("source_size_bytes", Long.class),
-                ready ? outputSize : null, ready, rs.getString("original_file_name"));
+                ready ? outputSize : null, ready, rs.getString("original_file_name"),
+                failure == null ? null : failure.name(),
+                failure == null ? null : failure.message());
         };
     }
 
     // sourceFileName is null for jobs created before V15 or uploaded without a usable name.
+    // failureCode/failureReason are set only when status is FAILED (UNKNOWN for jobs failed before V17).
     public record CloudJobResponse(UUID jobId, String preset, JobStatus status,
         String dispatchStatus, int processingAttempts, OffsetDateTime createdAt,
         OffsetDateTime updatedAt, Long sourceSizeBytes, Long outputSizeBytes,
-        boolean outputReady, String sourceFileName) {}
+        boolean outputReady, String sourceFileName,
+        String failureCode, String failureReason) {}
 
     public record JobPage(List<CloudJobResponse> items, int page, int size, boolean hasNext) {}
 }

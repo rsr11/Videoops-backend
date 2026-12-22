@@ -12,6 +12,9 @@ import org.junit.jupiter.api.io.TempDir;
 
 import videoops_api.video.VideoConversionService;
 import videoops_api.video.VideoValidationService;
+import videoops_api.video.VideoProbeService;
+import videoops_api.video.VideoProcessingException;
+import videoops_api.job.FailureCode;
 import videoops_api.video.VideoPreset;
 
 import java.io.IOException;
@@ -34,6 +37,7 @@ class WorkerTranscodeServiceTest {
     private S3VideoDownloadService downloader;
     private VideoConversionService converter;
     private VideoValidationService validator;
+    private VideoProbeService probe;
 
     private WorkerTranscodeService service;
     private UUID jobId;
@@ -42,7 +46,7 @@ class WorkerTranscodeServiceTest {
     private ListAppender<ILoggingEvent> stageLogs;
 
     @BeforeEach
-    void setUp() {
+    void setUp() throws Exception {
         jobId = UUID.randomUUID();
         stageLogger = (Logger) LoggerFactory.getLogger(WorkerStageTimer.class);
         originalLevel = stageLogger.getLevel();
@@ -54,11 +58,15 @@ class WorkerTranscodeServiceTest {
         downloader = mock(S3VideoDownloadService.class);
         converter = mock(VideoConversionService.class);
         validator = mock(VideoValidationService.class);
+        probe = mock(VideoProbeService.class);
+        when(probe.durationSeconds(any(Path.class))).thenReturn(10.0);
 
         service = new WorkerTranscodeService(
             downloader,
             converter,
-            validator
+            validator,
+            probe,
+            120
         );
     }
 
@@ -175,6 +183,7 @@ class WorkerTranscodeServiceTest {
         );
         assertStages(
             "s3_source_download outcome=success",
+            "ffprobe_source_check outcome=success",
             "ffmpeg_conversion outcome=success",
             "ffprobe_validation outcome=success"
         );
@@ -223,6 +232,7 @@ class WorkerTranscodeServiceTest {
         verifyNoInteractions(validator);
         assertStages(
             "s3_source_download outcome=success",
+            "ffprobe_source_check outcome=success",
             "ffmpeg_conversion outcome=not_completed"
         );
     }
@@ -274,6 +284,7 @@ class WorkerTranscodeServiceTest {
         ));
         assertStages(
             "s3_source_download outcome=success",
+            "ffprobe_source_check outcome=success",
             "ffmpeg_conversion outcome=success",
             "ffprobe_validation outcome=not_completed"
         );
@@ -323,7 +334,49 @@ class WorkerTranscodeServiceTest {
         verifyNoInteractions(validator);
         assertStages(
             "s3_source_download outcome=success",
+            "ffprobe_source_check outcome=success",
             "ffmpeg_conversion outcome=not_completed"
         );
+    }
+
+    // ---- A3: source length check before converting ----
+    @Test
+    void tooLongVideoFailsBeforeConversion() throws Exception {
+        mockDownload();
+        when(probe.durationSeconds(any(Path.class))).thenReturn(121.0);
+        Path directory = tempDir.resolve("job");
+        var error = assertThrows(VideoProcessingException.class,
+            () -> service.transcode(jobId, KEY, VideoPreset.VERTICAL, directory));
+        assertEquals(FailureCode.VIDEO_TOO_LONG, error.code());
+        verifyNoInteractions(converter, validator);
+        assertFalse(Files.exists(directory.resolve("original.mp4")));
+        assertStages("s3_source_download outcome=success", "ffprobe_source_check outcome=not_completed");
+    }
+
+    @Test
+    void videoAtTheLimitIsAccepted() throws Exception {
+        mockDownload();
+        when(probe.durationSeconds(any(Path.class))).thenReturn(120.4);
+        service.transcode(jobId, KEY, VideoPreset.VERTICAL, tempDir.resolve("job"));
+        verify(converter).convert(any(Path.class), any(Path.class), eq(VideoPreset.VERTICAL));
+    }
+
+    @Test
+    void unreadableSourceFailsBeforeConversion() throws Exception {
+        mockDownload();
+        when(probe.durationSeconds(any(Path.class)))
+            .thenThrow(new VideoProcessingException(FailureCode.UNREADABLE_VIDEO, "Source has no video stream"));
+        var error = assertThrows(VideoProcessingException.class,
+            () -> service.transcode(jobId, KEY, VideoPreset.VERTICAL, tempDir.resolve("job")));
+        assertEquals(FailureCode.UNREADABLE_VIDEO, error.code());
+        verifyNoInteractions(converter, validator);
+    }
+
+    @Test
+    void invalidLengthLimitIsRejected() {
+        assertThrows(IllegalArgumentException.class,
+            () -> new WorkerTranscodeService(downloader, converter, validator, probe, 0));
+        assertThrows(IllegalArgumentException.class,
+            () -> new WorkerTranscodeService(downloader, converter, validator, probe, 3601));
     }
 }

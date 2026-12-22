@@ -282,4 +282,63 @@ class WorkerJobProcessorTest {
         verify(leaseHandle).close();
         assertNoTemporaryFiles();
     }
+
+    // ---- Failure codes (feature 2) ----
+    private void failTranscodeWith(Exception error) throws Exception {
+        when(claims.claim(jobId, eventId)).thenReturn(Optional.of(job));
+        when(transcoder.transcode(eq(jobId), eq(KEY), eq(VideoPreset.VERTICAL), any(Path.class)))
+            .thenThrow(error);
+    }
+
+    @Test
+    void recordsCodeCarriedByTypedVideoFailure() throws Exception {
+        failTranscodeWith(new videoops_api.video.VideoProcessingException(
+            videoops_api.job.FailureCode.UNREADABLE_VIDEO, "FFmpeg failed: moov atom not found"));
+        assertThrows(IOException.class, () -> processor.process(received));
+        verify(claims).recordFailure(eq(jobId), eq(job.claimToken()),
+            eq(videoops_api.job.FailureCode.UNREADABLE_VIDEO), anyString());
+    }
+
+    @Test
+    void untypedTranscodeFailureRecordsProcessingError() throws Exception {
+        failTranscodeWith(new IOException("disk full"));
+        assertThrows(IOException.class, () -> processor.process(received));
+        verify(claims).recordFailure(eq(jobId), eq(job.claimToken()),
+            eq(videoops_api.job.FailureCode.PROCESSING_ERROR), anyString());
+    }
+
+    @Test
+    void uploadFailureRecordsProcessingError() throws Exception {
+        mockSuccessfulProcessing();
+        when(uploader.upload(eq(jobId), eq(job.claimToken()), eq(VideoPreset.VERTICAL), any(Path.class)))
+            .thenThrow(new IOException("S3 PutObject failed"));
+        assertThrows(IOException.class, () -> processor.process(received));
+        verify(claims).recordFailure(eq(jobId), eq(job.claimToken()),
+            eq(videoops_api.job.FailureCode.PROCESSING_ERROR), anyString());
+    }
+
+    @Test
+    void rejectedCompletionRecordsProcessingError() throws Exception {
+        mockSuccessfulProcessing();
+        when(completion.complete(jobId, eventId, job.claimToken(), uploaded)).thenReturn(false);
+        assertThrows(IllegalStateException.class, () -> processor.process(received));
+        verify(claims).recordFailure(eq(jobId), eq(job.claimToken()),
+            eq(videoops_api.job.FailureCode.PROCESSING_ERROR), anyString());
+    }
+
+    @Test
+    void recordedReasonContainsNoRawExceptionMessage() throws Exception {
+        failTranscodeWith(new IOException("FFmpeg failed: /tmp/videoops/job-secret/original.mp4"));
+        assertThrows(IOException.class, () -> processor.process(received));
+        verify(claims).recordFailure(eq(jobId), eq(job.claimToken()), any(),
+            argThat(reason -> !reason.contains("/tmp") && !reason.contains("FFmpeg failed")));
+    }
+
+    @Test
+    void alreadyFailedJobMessageIsAcknowledgedWithoutClaiming() throws Exception {
+        when(acknowledgements.acknowledgeIfFailed(received)).thenReturn(true);
+        assertTrue(processor.process(received));
+        verify(claims, never()).claim(any(), any());
+        verifyNoInteractions(transcoder, uploader);
+    }
 }
