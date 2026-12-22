@@ -38,8 +38,9 @@ public class OwnedStorageService {
     }
 
     @org.springframework.transaction.annotation.Transactional
-    public UploadResponse createUpload(UUID owner, long size) {
+    public UploadResponse createUpload(UUID owner, long size, String rawFileName) {
         if (size < 1 || size > MAX_BYTES) throw error(HttpStatus.BAD_REQUEST, "Invalid upload size");
+        String fileName = FileNames.sanitize(rawFileName);
         quota.ifAvailable(q -> q.reserveUpload(owner,size));
         String key = "uploads/" + UUID.randomUUID() + ".mp4";
         var request = PutObjectRequest.builder().bucket(bucket).key(key)
@@ -57,9 +58,9 @@ public class OwnedStorageService {
         // Always tell the client to send the declared content type.
         headers.putIfAbsent("content-type", List.of("video/mp4"));
         jdbc.update("""
-            INSERT INTO videoops_uploads (object_key,bucket,owner_id,expected_size_bytes,upload_url_expires_at)
-            VALUES (?,?,?,?,?)
-            """, key, bucket, owner, size, signed.expiration().atOffset(ZoneOffset.UTC));
+            INSERT INTO videoops_uploads (object_key,bucket,owner_id,expected_size_bytes,upload_url_expires_at,original_file_name)
+            VALUES (?,?,?,?,?,?)
+            """, key, bucket, owner, size, signed.expiration().atOffset(ZoneOffset.UTC), fileName);
         return new UploadResponse(key, signed.url().toString(), signed.expiration(), Map.copyOf(headers));
     }
 
@@ -92,18 +93,22 @@ public class OwnedStorageService {
 
     public DownloadResponse download(UUID owner, UUID jobId) {
         var rows = jdbc.query("""
-            SELECT status,output_bucket,output_s3_key,output_size_bytes
-            FROM render_jobs WHERE owner_id=? AND id=? AND source_bucket=?
-            """, (rs,n) -> new Output(rs.getString(1),rs.getString(2),rs.getString(3),rs.getLong(4)), owner,jobId,bucket);
+            SELECT j.status,j.output_bucket,j.output_s3_key,j.output_size_bytes,j.preset,u.original_file_name
+            FROM render_jobs j
+            LEFT JOIN videoops_uploads u
+              ON u.bucket=j.source_bucket AND u.object_key=j.source_s3_key AND u.owner_id=j.owner_id
+            WHERE j.owner_id=? AND j.id=? AND j.source_bucket=? AND j.deleted_at IS NULL
+            """, (rs,n) -> new Output(rs.getString(1),rs.getString(2),rs.getString(3),rs.getLong(4),
+                rs.getString(5),rs.getString(6)), owner,jobId,bucket);
         if (rows.isEmpty()) throw error(HttpStatus.NOT_FOUND, "Job not found");
         var row = rows.getFirst();
         if (!"COMPLETED".equals(row.status()) || !bucket.equals(row.bucket()) || row.size() <= 0
             || row.key() == null || !row.key().matches("outputs/" + jobId + "/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/(vertical|square|landscape)\\.mp4")) {
             throw error(HttpStatus.CONFLICT, "Valid completed output not available");
         }
-        String name = "videoops-" + jobId + ".mp4";
+        String name = FileNames.downloadName(row.fileName(), row.preset(), jobId);
         var request = GetObjectRequest.builder().bucket(bucket).key(row.key())
-            .responseContentType("video/mp4").responseContentDisposition("attachment; filename=\"" + name + "\"").build();
+            .responseContentType("video/mp4").responseContentDisposition(FileNames.contentDisposition(name, jobId)).build();
         var signed = presigner.presignGetObject(GetObjectPresignRequest.builder().signatureDuration(URL_TTL).getObjectRequest(request).build());
         return new DownloadResponse(jobId,name,signed.url().toString(),signed.expiration(),row.size());
     }
@@ -111,7 +116,7 @@ public class OwnedStorageService {
     private static ResponseStatusException error(HttpStatus code, String message) {
         return new ResponseStatusException(code,message);
     }
-    private record Output(String status,String bucket,String key,long size) {}
+    private record Output(String status,String bucket,String key,long size,String preset,String fileName) {}
     public record UploadResponse(String objectKey,String uploadUrl,Instant expiresAt,Map<String,List<String>> requiredHeaders) {
         @Override public String toString() { return "UploadResponse[redacted URL]"; }
     }

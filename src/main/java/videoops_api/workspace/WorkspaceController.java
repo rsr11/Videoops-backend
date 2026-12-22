@@ -23,8 +23,10 @@ public class WorkspaceController {
     private final OwnedStorageService storage;
     private final OwnedJobCreationService creation;
     private final OwnedJobQueryService query;
-    public WorkspaceController(OwnedStorageService storage, OwnedJobCreationService creation, OwnedJobQueryService query) {
-        this.storage=storage; this.creation=creation; this.query=query;
+    private final OwnedJobDeletionService deletion;
+    public WorkspaceController(OwnedStorageService storage, OwnedJobCreationService creation, OwnedJobQueryService query,
+                               OwnedJobDeletionService deletion) {
+        this.storage=storage; this.creation=creation; this.query=query; this.deletion=deletion;
     }
     private UUID owner(Jwt jwt) { return UUID.fromString(jwt.getSubject()); }
 
@@ -32,7 +34,7 @@ public class WorkspaceController {
     public ResponseEntity<OwnedStorageService.UploadResponse> upload(@AuthenticationPrincipal Jwt jwt,
             @Valid @RequestBody UploadRequest request) {
         return ResponseEntity.status(HttpStatus.CREATED).cacheControl(CacheControl.noStore())
-            .body(storage.createUpload(owner(jwt), request.sizeBytes()));
+            .body(storage.createUpload(owner(jwt), request.sizeBytes(), request.fileName()));
     }
     @PostMapping("/jobs")
     public ResponseEntity<VideoJob> create(@AuthenticationPrincipal Jwt jwt, @Valid @RequestBody CreateJobRequest request) {
@@ -56,6 +58,15 @@ public class WorkspaceController {
             @PathVariable("jobId") UUID jobId) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(storage.download(owner(jwt),jobId));
     }
-    public record UploadRequest(@NotNull @Min(1) @Max(OwnedStorageService.MAX_BYTES) Long sizeBytes) {}
+    // 204 also when the job was already deleted, so a retried request is safe.
+    // 404 not found / not yours, 409 still PENDING or PROCESSING, 503 S3 delete failed (job kept; retry).
+    @DeleteMapping("/jobs/{jobId}")
+    public ResponseEntity<Void> delete(@AuthenticationPrincipal Jwt jwt, @PathVariable("jobId") UUID jobId) {
+        deletion.delete(owner(jwt), jobId);
+        return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();
+    }
+    // fileName is optional so older clients that send only { sizeBytes } keep working.
+    public record UploadRequest(@NotNull @Min(1) @Max(OwnedStorageService.MAX_BYTES) Long sizeBytes,
+                                @Size(max=1024) String fileName) {}
     public record CreateJobRequest(@NotBlank @Size(max=512) String objectKey, @NotNull VideoPreset preset) {}
 }

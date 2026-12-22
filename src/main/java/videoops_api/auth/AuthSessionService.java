@@ -62,6 +62,16 @@ public class AuthSessionService {
         if(s!=null && s.active()) revoke(s.id(),"LOGOUT");
     }
 
+    // Revokes every unrevoked session of the user. Revocation also invalidates their access
+    // tokens at once, because the JWT validator checks each token's sid against this table.
+    @Transactional
+    public int logoutAll(UUID userId) {
+        return jdbc.update("""
+            UPDATE videoops_auth_sessions SET revoked_at=NOW(),revoke_reason='LOGOUT_ALL'
+            WHERE user_id=? AND revoked_at IS NULL
+            """,userId);
+    }
+
     private LockedSession lock(String raw) {
         if(raw==null || !raw.matches("[A-Za-z0-9_-]{43}")) return null;
         var ids=jdbc.query("SELECT session_id FROM videoops_refresh_tokens WHERE token_hash=?",(rs,n)->rs.getObject(1,UUID.class),hash(raw));

@@ -101,9 +101,10 @@ class WorkspaceIsolationIntegrationTest {
     String token(UUID id){var now=Instant.now();return "Bearer "+encoder.encode(JwtEncoderParameters.from(JwsHeader.with(MacAlgorithm.HS256).build(),
         JwtClaimsSet.builder().issuer(AuthSecurityConfig.ISSUER).audience(List.of(AuthSecurityConfig.AUDIENCE))
             .subject(id.toString()).issuedAt(now).expiresAt(now.plusSeconds(900)).id(UUID.randomUUID().toString()).build())).getTokenValue();}
-    String upload(String bearer) throws Exception {
+    String upload(String bearer) throws Exception { return upload(bearer,"{\"sizeBytes\":1024}"); }
+    String upload(String bearer,String body) throws Exception {
         var result=mvc.perform(post(BASE+"/uploads").header("Authorization",bearer).contentType(MediaType.APPLICATION_JSON)
-            .content("{\"sizeBytes\":1024}")).andExpect(status().isCreated())
+            .content(body)).andExpect(status().isCreated())
             .andExpect(header().string("Cache-Control","no-store"))
             .andExpect(jsonPath("$.requiredHeaders['if-none-match'][0]").value("*"))
             .andExpect(jsonPath("$.uploadUrl").isString()).andReturn();
@@ -115,8 +116,9 @@ class WorkspaceIsolationIntegrationTest {
             .andExpect(status().isCreated()).andReturn();
         return UUID.fromString(JsonPath.read(result.getResponse().getContentAsString(),"$.id"));
     }
-    UUID complete(String bearer) throws Exception {
-        UUID id=job(bearer,upload(bearer));
+    UUID complete(String bearer) throws Exception { return complete(bearer,upload(bearer)); }
+    UUID complete(String bearer,String key) throws Exception {
+        UUID id=job(bearer,key);
         UUID event=jdbc.queryForObject("SELECT id FROM job_outbox WHERE job_id=?",UUID.class,id);
         jdbc.update("UPDATE job_outbox SET status='SENT',sent_at=NOW(),locked_until=NULL WHERE id=?",event);
         var claim=new WorkerJobClaimService(jdbc).claim(id,event).orElseThrow();
@@ -211,4 +213,141 @@ class WorkspaceIsolationIntegrationTest {
         assertEquals(a,jdbc.queryForObject("SELECT owner_id FROM videoops_uploads WHERE object_key=?",UUID.class,key));
     }
 
+    // ---- Original file names (feature 1) ----
+    static String disposition(String downloadUrl) {
+        String query=java.net.URI.create(downloadUrl).getRawQuery();
+        for(String part:query.split("&")) if(part.startsWith("response-content-disposition="))
+            return java.net.URLDecoder.decode(part.substring(part.indexOf('=')+1),java.nio.charset.StandardCharsets.UTF_8);
+        throw new AssertionError("No response-content-disposition in presigned URL");
+    }
+    @Test void fileNameIsSanitizedStoredAndReturnedInListAndGet() throws Exception {
+        String key=upload(ta,"{\"sizeBytes\":1024,\"fileName\":\"C:\\\\fakepath\\\\\u00C9t\u00E9 sale\u202E.mp4\"}");
+        assertEquals("\u00C9t\u00E9 sale.mp4",jdbc.queryForObject("SELECT original_file_name FROM videoops_uploads WHERE object_key=?",String.class,key));
+        UUID id=job(ta,key);
+        mvc.perform(get(BASE+"/jobs/"+id).header("Authorization",ta)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.sourceFileName").value("\u00C9t\u00E9 sale.mp4"));
+        mvc.perform(get(BASE+"/jobs").header("Authorization",ta)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.items[0].jobId").value(id.toString()))
+            .andExpect(jsonPath("$.items[0].sourceFileName").value("\u00C9t\u00E9 sale.mp4"));
+    }
+    @Test void downloadUsesOriginalNameAndPresetWithEncodedHeader() throws Exception {
+        UUID id=complete(ta,upload(ta,"{\"sizeBytes\":1024,\"fileName\":\"\u00C9t\u00E9 sale.mp4\"}"));
+        var result=mvc.perform(get(BASE+"/jobs/"+id+"/download-url").header("Authorization",ta)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.fileName").value("\u00C9t\u00E9 sale-vertical.mp4")).andReturn();
+        String url=JsonPath.read(result.getResponse().getContentAsString(),"$.downloadUrl");
+        assertEquals("attachment; filename=\"Ete sale-vertical.mp4\"; filename*=UTF-8''%C3%89t%C3%A9%20sale-vertical.mp4",disposition(url));
+    }
+    @Test void uploadsWithoutFileNameKeepDefaultBehaviour() throws Exception {
+        UUID id=complete(ta);
+        mvc.perform(get(BASE+"/jobs/"+id).header("Authorization",ta)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.sourceFileName").value(org.hamcrest.Matchers.nullValue()));
+        var result=mvc.perform(get(BASE+"/jobs/"+id+"/download-url").header("Authorization",ta)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.fileName").value("videoops-"+id+".mp4")).andReturn();
+        assertEquals("attachment; filename=\"videoops-"+id+".mp4\"",
+            disposition(JsonPath.read(result.getResponse().getContentAsString(),"$.downloadUrl")));
+    }
+    @Test void unusableFileNameIsStoredAsNull() throws Exception {
+        String key=upload(ta,"{\"sizeBytes\":1024,\"fileName\":\"\\u0000 ... \\u202E\"}");
+        assertNull(jdbc.queryForObject("SELECT original_file_name FROM videoops_uploads WHERE object_key=?",String.class,key));
+    }
+    @Test void overlongFileNameIsRejected() throws Exception {
+        mvc.perform(post(BASE+"/uploads").header("Authorization",ta).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"sizeBytes\":1024,\"fileName\":\""+"a".repeat(1025)+"\"}")).andExpect(status().isBadRequest());
+        assertEquals(0L,jdbc.queryForObject("SELECT COUNT(*) FROM videoops_uploads WHERE owner_id=?",Long.class,a));
+    }
+    @Test void anotherUsersFileNameIsNotVisible() throws Exception {
+        UUID id=job(ta,upload(ta,"{\"sizeBytes\":1024,\"fileName\":\"private.mp4\"}"));
+        mvc.perform(get(BASE+"/jobs").header("Authorization",tb)).andExpect(jsonPath("$.items.length()").value(0));
+        mvc.perform(get(BASE+"/jobs/"+id).header("Authorization",tb)).andExpect(status().isNotFound());
+    }
+
+    // ---- Delete jobs (feature 4) ----
+    org.springframework.test.web.servlet.ResultActions delete(String bearer,UUID id) throws Exception {
+        var req=org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete(BASE+"/jobs/"+id);
+        if(bearer!=null)req.header("Authorization",bearer);
+        return mvc.perform(req);
+    }
+    String sourceKey(UUID id){return jdbc.queryForObject("SELECT source_s3_key FROM render_jobs WHERE id=?",String.class,id);}
+    String outputKey(UUID id){return jdbc.queryForObject("SELECT output_s3_key FROM render_jobs WHERE id=?",String.class,id);}
+    java.util.List<String> deletedKeys(){
+        var captor=org.mockito.ArgumentCaptor.forClass(DeleteObjectRequest.class);
+        verify(s3,atLeast(0)).deleteObject(captor.capture());
+        return captor.getAllValues().stream().peek(r->assertEquals(BUCKET,r.bucket())).map(DeleteObjectRequest::key).toList();
+    }
+    @Test void deletingCompletedJobRemovesFilesAndHidesIt() throws Exception {
+        UUID id=complete(ta);String source=sourceKey(id),output=outputKey(id);
+        delete(ta,id).andExpect(status().isNoContent()).andExpect(header().string("Cache-Control","no-store"));
+        assertEquals(List.of(output,source),deletedKeys());
+        mvc.perform(get(BASE+"/jobs/"+id).header("Authorization",ta)).andExpect(status().isNotFound());
+        mvc.perform(get(BASE+"/jobs/"+id+"/download-url").header("Authorization",ta)).andExpect(status().isNotFound());
+        mvc.perform(get(BASE+"/jobs").header("Authorization",ta)).andExpect(jsonPath("$.items.length()").value(0));
+        assertNotNull(jdbc.queryForObject("SELECT deleted_at FROM render_jobs WHERE id=?",Object.class,id));
+        assertNotNull(jdbc.queryForObject("SELECT retired_at FROM videoops_uploads WHERE object_key=?",Object.class,source));
+        assertNotNull(jdbc.queryForObject("SELECT cleanup_deleted_at FROM videoops_uploads WHERE object_key=?",Object.class,source));
+    }
+    @Test void deletingFailedJobRemovesSourceOnly() throws Exception {
+        UUID id=job(ta,upload(ta));String source=sourceKey(id);
+        jdbc.update("UPDATE render_jobs SET status='FAILED' WHERE id=?",id);
+        delete(ta,id).andExpect(status().isNoContent());
+        assertEquals(List.of(source),deletedKeys());
+        mvc.perform(get(BASE+"/jobs/"+id).header("Authorization",ta)).andExpect(status().isNotFound());
+    }
+    @Test void unfinishedJobsCannotBeDeleted() throws Exception {
+        UUID id=job(ta,upload(ta));
+        delete(ta,id).andExpect(status().isConflict());
+        jdbc.update("UPDATE render_jobs SET status='PROCESSING' WHERE id=?",id);
+        delete(ta,id).andExpect(status().isConflict());
+        verify(s3,never()).deleteObject(any(DeleteObjectRequest.class));
+        mvc.perform(get(BASE+"/jobs/"+id).header("Authorization",ta)).andExpect(status().isOk());
+        assertNull(jdbc.queryForObject("SELECT retired_at FROM videoops_uploads WHERE object_key=?",Object.class,sourceKey(id)));
+    }
+    @Test void otherUsersAndUnknownJobsReturn404() throws Exception {
+        UUID id=complete(ta);
+        delete(tb,id).andExpect(status().isNotFound());
+        delete(ta,UUID.randomUUID()).andExpect(status().isNotFound());
+        delete(null,id).andExpect(status().isUnauthorized());
+        verify(s3,never()).deleteObject(any(DeleteObjectRequest.class));
+        mvc.perform(get(BASE+"/jobs/"+id).header("Authorization",ta)).andExpect(status().isOk());
+    }
+    @Test void repeatedDeleteIsSafe() throws Exception {
+        UUID id=complete(ta);
+        delete(ta,id).andExpect(status().isNoContent());
+        delete(ta,id).andExpect(status().isNoContent());
+        assertEquals(2,deletedKeys().size());
+        delete(tb,id).andExpect(status().isNotFound());
+    }
+    @Test void sharedSourceIsKeptUntilItsLastJobIsDeleted() throws Exception {
+        String key=upload(ta);
+        UUID first=complete(ta,key),second=complete(ta,key);
+        delete(ta,first).andExpect(status().isNoContent());
+        assertEquals(List.of(outputKey(first)),deletedKeys());
+        assertNull(jdbc.queryForObject("SELECT retired_at FROM videoops_uploads WHERE object_key=?",Object.class,key));
+        mvc.perform(get(BASE+"/jobs/"+second+"/download-url").header("Authorization",ta)).andExpect(status().isOk());
+        delete(ta,second).andExpect(status().isNoContent());
+        assertEquals(List.of(outputKey(first),outputKey(second),key),deletedKeys());
+    }
+    @Test void s3FailureKeepsJobVisibleAndRetrySucceeds() throws Exception {
+        UUID id=complete(ta);String source=sourceKey(id);
+        when(s3.deleteObject(any(DeleteObjectRequest.class)))
+            .thenThrow(software.amazon.awssdk.core.exception.SdkClientException.create("fixture network error"));
+        delete(ta,id).andExpect(status().isServiceUnavailable());
+        mvc.perform(get(BASE+"/jobs/"+id).header("Authorization",ta)).andExpect(status().isOk());
+        assertNull(jdbc.queryForObject("SELECT deleted_at FROM render_jobs WHERE id=?",Object.class,id));
+        assertNull(jdbc.queryForObject("SELECT cleanup_deleted_at FROM videoops_uploads WHERE object_key=?",Object.class,source));
+        reset(s3);
+        delete(ta,id).andExpect(status().isNoContent());
+        assertEquals(List.of(outputKey(id),source),deletedKeys());
+        mvc.perform(get(BASE+"/jobs/"+id).header("Authorization",ta)).andExpect(status().isNotFound());
+    }
+    @Test void deletedSourceCannotStartANewJob() throws Exception {
+        String key=upload(ta);UUID id=complete(ta,key);
+        delete(ta,id).andExpect(status().isNoContent());
+        mvc.perform(post(BASE+"/jobs").header("Authorization",ta).contentType(MediaType.APPLICATION_JSON).content(jobBody(key)))
+            .andExpect(status().isNotFound());
+    }
+    @Test void databaseRejectsDeletingUnfinishedJob() throws Exception {
+        UUID id=job(ta,upload(ta));
+        assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+            ()->jdbc.update("UPDATE render_jobs SET deleted_at=NOW() WHERE id=?",id));
+    }
 }

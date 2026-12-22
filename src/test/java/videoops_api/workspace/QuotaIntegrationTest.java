@@ -243,4 +243,28 @@ class QuotaIntegrationTest {
         assertFalse(windows.isEmpty());assertTrue(windows.stream().allMatch(h->h<=2));
         assertEquals(accepted,windows.stream().mapToInt(Integer::intValue).sum());
     }
+
+    // ---- Delete jobs (feature 4): quota is never refunded ----
+    @Test void deletingJobsDoesNotRefundQuota() throws Exception {
+        UUID id=job(ta,upload(ta));
+        jdbc.update("UPDATE render_jobs SET status='FAILED' WHERE id=?",id);
+        var before=quota.usage(a);
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete(BASE+"/jobs/"+id)
+            .header("Authorization",ta)).andExpect(status().isNoContent());
+        var after=quota.usage(a);
+        assertEquals(before.jobsToday(),after.jobsToday());assertEquals(before.jobsThisMonth(),after.jobsThisMonth());
+        assertEquals(before.uploadsToday(),after.uploadsToday());assertEquals(before.reservedUploadBytesToday(),after.reservedUploadBytesToday());
+    }
+    @Test void deletedJobsStillCountTowardsDailyLimit() throws Exception {
+        for(int i=0;i<3;i++){
+            // Upload limits are tested elsewhere; keep them out of the way so only the job limit applies.
+            jdbc.update("UPDATE videoops_daily_usage SET uploads=0,upload_bytes=0 WHERE owner_id=?",a);
+            UUID id=job(ta,upload(ta));
+            jdbc.update("UPDATE render_jobs SET status='FAILED' WHERE id=?",id);
+            mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete(BASE+"/jobs/"+id)
+                .header("Authorization",ta)).andExpect(status().isNoContent());
+        }
+        jdbc.update("UPDATE videoops_daily_usage SET uploads=0,upload_bytes=0 WHERE owner_id=?",a);
+        assertEquals(429,jobStatus(ta,upload(ta)));
+    }
 }

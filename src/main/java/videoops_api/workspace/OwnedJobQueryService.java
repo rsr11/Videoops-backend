@@ -23,14 +23,17 @@ public class OwnedJobQueryService {
         SELECT j.id, j.preset, j.status, j.created_at, j.updated_at,
                j.source_size_bytes, j.output_bucket, j.output_s3_key,
                j.output_size_bytes, j.worker_attempt_count,
-               o.status AS dispatch_status
+               o.status AS dispatch_status, u.original_file_name
         FROM render_jobs j
+        LEFT JOIN videoops_uploads u
+          ON u.bucket = j.source_bucket AND u.object_key = j.source_s3_key AND u.owner_id = j.owner_id
         LEFT JOIN LATERAL (
             SELECT status FROM job_outbox
             WHERE job_id = j.id AND event_type = 'RENDER_REQUESTED'
             ORDER BY created_at DESC, id DESC LIMIT 1
         ) o ON TRUE
         WHERE j.owner_id = ? AND j.source_bucket = ? AND j.source_s3_key IS NOT NULL
+          AND j.deleted_at IS NULL
         """;
     private static final String ORDER = " ORDER BY j.created_at DESC, j.id DESC LIMIT ? OFFSET ?";
     private final JdbcTemplate jdbc;
@@ -78,14 +81,15 @@ public class OwnedJobQueryService {
                 rs.getObject("created_at", OffsetDateTime.class),
                 rs.getObject("updated_at", OffsetDateTime.class),
                 rs.getObject("source_size_bytes", Long.class),
-                ready ? outputSize : null, ready);
+                ready ? outputSize : null, ready, rs.getString("original_file_name"));
         };
     }
 
+    // sourceFileName is null for jobs created before V15 or uploaded without a usable name.
     public record CloudJobResponse(UUID jobId, String preset, JobStatus status,
         String dispatchStatus, int processingAttempts, OffsetDateTime createdAt,
         OffsetDateTime updatedAt, Long sourceSizeBytes, Long outputSizeBytes,
-        boolean outputReady) {}
+        boolean outputReady, String sourceFileName) {}
 
     public record JobPage(List<CloudJobResponse> items, int page, int size, boolean hasNext) {}
 }

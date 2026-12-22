@@ -34,7 +34,8 @@ public class QuotaRateFilter extends OncePerRequestFilter {
             scope="register";subject=req.getRemoteAddr();limit=register;
         }else if("POST".equals(req.getMethod()) && (path.equals("/api/v1/auth/google") || path.equals("/api/v1/auth/google/challenge"))){
             scope="google";subject=req.getRemoteAddr();limit=google;
-        }else if("POST".equals(req.getMethod()) && (path.equals("/api/v1/auth/refresh") || path.equals("/api/v1/auth/logout"))){
+        }else if("POST".equals(req.getMethod()) && (path.equals("/api/v1/auth/refresh") || path.equals("/api/v1/auth/logout")
+                || path.equals("/api/v1/auth/logout-all"))){
             scope="session";subject=req.getRemoteAddr();limit=session;
         }else if(path.startsWith("/api/v1/workspace/")){
             var auth=SecurityContextHolder.getContext().getAuthentication();
