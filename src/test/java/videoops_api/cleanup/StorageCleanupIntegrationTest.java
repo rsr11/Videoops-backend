@@ -172,4 +172,97 @@ class StorageCleanupIntegrationTest {
         });
         assertFalse(retired(key));verify(s3,never()).deleteObject(any(DeleteObjectRequest.class));
     }
+
+    // ---- A5: old rate windows (IP addresses) are removed even in dry-run or with a versioned bucket ----
+    long minute(){return Objects.requireNonNull(jdbc.queryForObject("SELECT floor(extract(epoch FROM clock_timestamp())/60)::bigint",Long.class));}
+    void rateWindows(String subject){
+        long m=minute();
+        jdbc.update("INSERT INTO videoops_rate_windows(scope,subject,window_start,hits) VALUES ('google',?,?,1),('google',?,?,1)",subject,m-3000,subject,m);
+    }
+    long windows(String subject){return Objects.requireNonNull(jdbc.queryForObject("SELECT count(*) FROM videoops_rate_windows WHERE subject=?",Long.class,subject));}
+    @Test void dryRunStillRemovesOldRateWindows(){
+        String subject="192.0.2."+(int)(Math.random()*200);rateWindows(subject);
+        String key=upload(true);
+        var result=service(key,true).runOnce();
+        assertTrue(result.dryRun());assertTrue(result.rateWindows()>=1);
+        assertEquals(1L,windows(subject));assertFalse(retired(key));verifyNoInteractions(s3);
+    }
+    @Test void versionedBucketStillRemovesOldRateWindows(){
+        String subject="198.51.100."+(int)(Math.random()*200);rateWindows(subject);
+        String key=upload(true);
+        when(s3.getBucketVersioning(any(GetBucketVersioningRequest.class))).thenReturn(GetBucketVersioningResponse.builder().status(BucketVersioningStatus.ENABLED).build());
+        assertThrows(IllegalStateException.class,()->service(key,false).runOnce());
+        assertEquals(1L,windows(subject));assertFalse(retired(key));verify(s3,never()).deleteObject(any(DeleteObjectRequest.class));
+    }
+
+    // ---- A4: automatic deletion of finished jobs after the retention period ----
+    @Autowired videoops_api.workspace.OwnedJobDeletionService deletion;
+    RetentionCleanupService retention(boolean dry){return new RetentionCleanupService(jdbc,deletion,BUCKET,7,100,dry);}
+    UUID finished(String key,String status,int daysAgo){
+        var job=creation.create(owner,key,VideoPreset.VERTICAL);
+        if("COMPLETED".equals(status)){
+            UUID event=jdbc.queryForObject("SELECT id FROM job_outbox WHERE job_id=?",UUID.class,job.id());
+            jdbc.update("UPDATE job_outbox SET status='SENT',sent_at=NOW(),locked_until=NULL WHERE id=?",event);
+            var claim=new videoops_api.worker.WorkerJobClaimService(jdbc).claim(job.id(),event).orElseThrow();
+            assertTrue(new videoops_api.worker.WorkerJobCompletionService(jdbc).complete(job.id(),event,claim.claimToken(),
+                new videoops_api.worker.S3UploadedOutput(BUCKET,"outputs/"+job.id()+"/"+claim.claimToken()+"/vertical.mp4",2048L,"\"output-etag\"")));
+        } else if(!"PENDING".equals(status)) {
+            jdbc.update("UPDATE render_jobs SET status=? WHERE id=?",status,job.id());
+        }
+        jdbc.update("UPDATE render_jobs SET updated_at=now()-(? * interval '1 day') WHERE id=?",daysAgo,job.id());
+        return job.id();
+    }
+    boolean jobDeleted(UUID id){return Boolean.TRUE.equals(jdbc.queryForObject("SELECT deleted_at IS NOT NULL FROM render_jobs WHERE id=?",Boolean.class,id));}
+    java.util.List<String> s3Deletes(){
+        var captor=org.mockito.ArgumentCaptor.forClass(DeleteObjectRequest.class);
+        verify(s3,atLeast(0)).deleteObject(captor.capture());
+        return captor.getAllValues().stream().map(DeleteObjectRequest::key).toList();
+    }
+    String outputOf(UUID id){return jdbc.queryForObject("SELECT output_s3_key FROM render_jobs WHERE id=?",String.class,id);}
+    @Test void retentionDryRunOnlyCounts(){
+        UUID a=finished(upload(false),"COMPLETED",8),b=finished(upload(false),"FAILED",8);
+        var result=retention(true).runOnce();
+        assertTrue(result.dryRun());assertTrue(result.eligible()>=2);assertEquals(0,result.deleted());
+        assertFalse(jobDeleted(a));assertFalse(jobDeleted(b));verify(s3,never()).deleteObject(any(DeleteObjectRequest.class));
+    }
+    @Test void retentionDeletesOnlyOldFinishedJobs(){
+        String oldDoneKey=upload(false),oldFailedKey=upload(false),recentKey=upload(false),pendingKey=upload(false);
+        UUID oldDone=finished(oldDoneKey,"COMPLETED",8),oldFailed=finished(oldFailedKey,"FAILED",8);
+        UUID recent=finished(recentKey,"COMPLETED",6),pending=finished(pendingKey,"PENDING",30);
+        String output=outputOf(oldDone);
+        var result=retention(false).runOnce();
+        assertFalse(result.dryRun());assertTrue(result.deleted()>=2);
+        assertTrue(jobDeleted(oldDone));assertTrue(jobDeleted(oldFailed));
+        assertFalse(jobDeleted(recent));assertFalse(jobDeleted(pending));
+        var keys=s3Deletes();
+        assertTrue(keys.containsAll(java.util.List.of(output,oldDoneKey,oldFailedKey)),keys.toString());
+        assertFalse(keys.contains(recentKey));assertFalse(keys.contains(pendingKey));assertFalse(keys.contains(outputOf(recent)));
+    }
+    @Test void retentionDoesNotRefundQuota(){
+        UUID id=finished(upload(false),"FAILED",8);
+        var before=jdbc.queryForList("SELECT usage_day,jobs,uploads,upload_bytes FROM videoops_daily_usage WHERE owner_id=? ORDER BY usage_day",owner);
+        retention(false).runOnce();
+        assertTrue(jobDeleted(id));
+        assertEquals(before,jdbc.queryForList("SELECT usage_day,jobs,uploads,upload_bytes FROM videoops_daily_usage WHERE owner_id=? ORDER BY usage_day",owner));
+    }
+    @Test void retentionKeepsSharedSourceUntilItsLastJobGoes(){
+        String key=upload(false);
+        UUID old=finished(key,"COMPLETED",8),recent=finished(key,"COMPLETED",1);
+        retention(false).runOnce();
+        assertTrue(jobDeleted(old));assertFalse(jobDeleted(recent));
+        assertFalse(s3Deletes().contains(key));assertFalse(retired(key));
+    }
+    @Test void retentionS3FailureKeepsJobAndRetriesNextRun(){
+        UUID id=finished(upload(false),"COMPLETED",8);
+        doThrow(software.amazon.awssdk.core.exception.SdkClientException.create("fixture network error"))
+            .when(s3).deleteObject(any(DeleteObjectRequest.class));
+        assertTrue(retention(false).runOnce().failed()>=1);assertFalse(jobDeleted(id));
+        doReturn(DeleteObjectResponse.builder().build()).when(s3).deleteObject(any(DeleteObjectRequest.class));
+        retention(false).runOnce();assertTrue(jobDeleted(id));
+    }
+    @Test void retentionRejectsInvalidSettings(){
+        assertThrows(IllegalArgumentException.class,()->new RetentionCleanupService(jdbc,deletion,BUCKET,0,10,true));
+        assertThrows(IllegalArgumentException.class,()->new RetentionCleanupService(jdbc,deletion,BUCKET,7,0,true));
+        assertThrows(IllegalArgumentException.class,()->new RetentionCleanupService(jdbc,deletion," ",7,10,true));
+    }
 }

@@ -1,6 +1,7 @@
 package videoops_api.cleanup;
 
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
@@ -11,6 +12,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.transaction.PlatformTransactionManager;
 import software.amazon.awssdk.services.s3.S3Client;
+import videoops_api.workspace.OwnedJobDeletionService;
 
 @Configuration(proxyBeanMethods=false)
 @Profile("local & !worker")
@@ -25,25 +27,56 @@ public class CleanupConfig {
             @Value("${videoops.cleanup.rate-retention-hours:48}") int rate,
             @Value("${videoops.cleanup.dry-run:true}") boolean dryRun,
             @Value("${server.address:}") String address,
+            @Value("${videoops.deployment.local-container:false}") boolean localContainer,
             @Value("${videoops.auth.enabled:false}") boolean auth,
             @Value("${videoops.ownership.enabled:false}") boolean ownership,
             @Value("${videoops.quota.enabled:false}") boolean quota) {
-        if(!"127.0.0.1".equals(address)||!auth||!ownership||!quota)
-            throw new IllegalStateException("Cleanup requires localhost with auth, ownership and quota enabled");
+        requireSafeDeployment(address,localContainer,auth,ownership,quota);
         return new StorageCleanupService(jdbc,s3,tx,bucket,onlyKey,batch,grace,rate,dryRun);
     }
+
+    // Same address rule as AuthSecurityConfig: localhost, or the local container (0.0.0.0 + local-container flag).
+    static void requireSafeDeployment(String address,boolean localContainer,boolean auth,boolean ownership,boolean quota){
+        boolean allowedAddress="127.0.0.1".equals(address) || (localContainer && "0.0.0.0".equals(address));
+        if(!allowedAddress||!auth||!ownership||!quota)
+            throw new IllegalStateException("Cleanup requires localhost or the local container, with auth, ownership and quota enabled");
+    }
+
+    @Bean
+    @ConditionalOnProperty(name="videoops.retention.enabled",havingValue="true")
+    RetentionCleanupService retentionCleanupService(JdbcTemplate jdbc,ObjectProvider<OwnedJobDeletionService> deletion,
+            @Value("${AWS_S3_BUCKET}") String bucket,
+            @Value("${videoops.retention.days:7}") int days,
+            @Value("${videoops.retention.batch-size:20}") int batch,
+            @Value("${videoops.retention.dry-run:true}") boolean dryRun) {
+        var service=deletion.getIfAvailable();
+        if(service==null) throw new IllegalStateException("Retention requires the workspace delete service (auth and ownership enabled)");
+        return new RetentionCleanupService(jdbc,service,bucket,days,batch,dryRun);
+    }
+
     @Bean(name="videoopsCleanupTaskScheduler", defaultCandidate=false)
     org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler videoopsCleanupTaskScheduler(){
         var scheduler=new org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler();
         scheduler.setPoolSize(1);scheduler.setThreadNamePrefix("videoops-cleanup-");
         return scheduler;
     }
-    @Bean CleanupScheduler cleanupScheduler(StorageCleanupService cleanup){return new CleanupScheduler(cleanup);}
+    @Bean CleanupScheduler cleanupScheduler(StorageCleanupService cleanup,ObjectProvider<RetentionCleanupService> retention){
+        return new CleanupScheduler(cleanup,retention.getIfAvailable());
+    }
     public static class CleanupScheduler {
         private final StorageCleanupService cleanup;
-        public CleanupScheduler(StorageCleanupService cleanup){this.cleanup=cleanup;}
+        private final RetentionCleanupService retention;
+        public CleanupScheduler(StorageCleanupService cleanup,RetentionCleanupService retention){
+            this.cleanup=cleanup;this.retention=retention;
+        }
         @Scheduled(scheduler="videoopsCleanupTaskScheduler",fixedDelayString="${videoops.cleanup.poll-delay-ms:3600000}",initialDelayString="${videoops.cleanup.initial-delay-ms:10000}")
         public void tick(){
+            // Retention first, then storage cleanup (abandoned uploads, old rate windows).
+            // A failure in one is logged and does not stop the other.
+            if(retention!=null){
+                try {retention.runOnce();}
+                catch(RuntimeException error){LoggerFactory.getLogger(CleanupScheduler.class).error("Retention cycle failed",error);}
+            }
             try {cleanup.runOnce();}
             catch(RuntimeException error){LoggerFactory.getLogger(CleanupScheduler.class).error("Cleanup cycle failed",error);}
         }
