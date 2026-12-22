@@ -40,6 +40,9 @@ public class StorageCleanupService {
     }
 
     public Result runOnce() {
+        // Old rate windows hold IP addresses (the Privacy page promises about 48 hours). Removing them
+        // touches no S3 object, so it runs first: in dry-run mode too, and even if the bucket check fails.
+        int old=pruneRateWindows();
         if(dryRun) {
             long eligible = jdbc.queryForObject("""
                 SELECT count(*) FROM videoops_uploads u WHERE bucket=? AND (?='' OR object_key=?)
@@ -50,8 +53,7 @@ public class StorageCleanupService {
                 AND retired_at IS NOT NULL AND cleanup_deleted_at IS NULL
                 AND cleanup_next_attempt_at<=clock_timestamp() AND
                 """ + UNUSED,Long.class,bucket,onlyKey,onlyKey);
-            long old = jdbc.queryForObject("SELECT count(*) FROM videoops_rate_windows WHERE window_start < floor(extract(epoch FROM clock_timestamp())/60)::bigint - (? * 60)",Long.class,rateHours);
-            log.info("Cleanup dry run: eligible uploads={}, retryable deletions={}, expired rate windows={}",eligible,retry,old);
+            log.info("Cleanup dry run: eligible uploads={}, retryable deletions={}, rate windows removed={}",eligible,retry,old);
             return new Result(eligible,retry,0,0,old,true);
         }
         // Refuse versioned/suspended buckets: a simple DeleteObject would not necessarily reclaim storage.
@@ -71,14 +73,17 @@ public class StorageCleanupService {
             if(outcome==null || outcome==Outcome.NONE) break;
             if(outcome==Outcome.DELETED) deleted++; else failed++;
         }
-        int old=jdbc.update("""
+        log.info("Cleanup completed: retired={}, deleted={}, retry scheduled={}, rate windows removed={}",retired,deleted,failed,old);
+        return new Result(retired,0,deleted,failed,old,false);
+    }
+
+    private int pruneRateWindows() {
+        return jdbc.update("""
             DELETE FROM videoops_rate_windows WHERE (scope,subject,window_start) IN (
                 SELECT scope,subject,window_start FROM videoops_rate_windows
                 WHERE window_start < floor(extract(epoch FROM clock_timestamp())/60)::bigint - (? * 60)
                 ORDER BY window_start LIMIT ? FOR UPDATE SKIP LOCKED)
             """,rateHours,batch*100);
-        log.info("Cleanup completed: retired={}, deleted={}, retry scheduled={}, rate windows removed={}",retired,deleted,failed,old);
-        return new Result(retired,0,deleted,failed,old,false);
     }
 
     private boolean retireOne() {
