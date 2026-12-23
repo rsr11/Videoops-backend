@@ -38,3 +38,5 @@ build/
 .env
 .env.*
 !.env.example
+# Local Compose values (copy compose.videoops.env.example)
+compose.videoops.env
