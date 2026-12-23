@@ -9,6 +9,8 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 import java.util.UUID;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
+import videoops_api.api.ApiException;
 
 @Service
 @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
@@ -17,10 +19,18 @@ public class GoogleAuthService {
     private final JdbcTemplate jdbc;
     private final AuthService auth;
     private final ObjectProvider<AuthSessionService> sessions;
-    public GoogleAuthService(JdbcTemplate jdbc, AuthService auth, ObjectProvider<AuthSessionService> sessions) { this.jdbc = jdbc; this.auth = auth; this.sessions=sessions; }
+    private final long maxUsers;
+    // Any fixed number works; it only has to be the same for every API instance.
+    private static final long SIGNUP_LOCK = 0x56_4F_50_53L; // "VOPS"
+    public GoogleAuthService(JdbcTemplate jdbc, AuthService auth, ObjectProvider<AuthSessionService> sessions,
+            @Value("${videoops.site.max-users:100}") long maxUsers) {
+        if (maxUsers < 1) throw new IllegalArgumentException("videoops.site.max-users must be positive");
+        this.jdbc = jdbc; this.auth = auth; this.sessions=sessions; this.maxUsers = maxUsers;
+    }
 
     @Transactional
     public LoginResult login(GoogleIdTokenVerifier.Identity identity) {
+        requireSignupAllowed(identity.sub());
         jdbc.update("""
             INSERT INTO videoops_users(id,email,password_hash,auth_provider,google_sub,email_verified_at,
                 last_login_at,display_name,profile_picture_url)
@@ -41,6 +51,21 @@ public class GoogleAuthService {
         var grant=service.create(id);
         return new LoginResult(grant.access(),grant);
     }
+    // Existing Google users always sign in. A new account is created only while the site is under
+    // videoops.site.max-users. The transaction-scoped advisory lock serialises concurrent sign-ups,
+    // and the count runs after it, so two sign-ups at the limit cannot both get through.
+    private void requireSignupAllowed(String googleSub) {
+        Boolean existing = jdbc.queryForObject(
+            "SELECT EXISTS(SELECT 1 FROM videoops_users WHERE google_sub=? AND auth_provider='GOOGLE')", Boolean.class, googleSub);
+        if (Boolean.TRUE.equals(existing)) return;
+        jdbc.query("SELECT pg_advisory_xact_lock(?)", rs -> null, SIGNUP_LOCK);
+        Long users = jdbc.queryForObject("SELECT count(*) FROM videoops_users", Long.class);
+        if (users != null && users >= maxUsers) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "SIGNUPS_CLOSED",
+                "New sign-ups are closed for now. Existing users can still sign in");
+        }
+    }
+
     public record LoginResult(AuthService.TokenResponse access, AuthSessionService.SessionGrant grant) {
         @Override public String toString(){return "LoginResult[redacted]";}
     }

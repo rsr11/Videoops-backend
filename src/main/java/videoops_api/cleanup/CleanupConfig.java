@@ -12,6 +12,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.transaction.PlatformTransactionManager;
 import software.amazon.awssdk.services.s3.S3Client;
+import videoops_api.plan.PlanCatalog;
 import videoops_api.workspace.OwnedJobDeletionService;
 
 @Configuration(proxyBeanMethods=false)
@@ -46,12 +47,12 @@ public class CleanupConfig {
     @ConditionalOnProperty(name="videoops.retention.enabled",havingValue="true")
     RetentionCleanupService retentionCleanupService(JdbcTemplate jdbc,ObjectProvider<OwnedJobDeletionService> deletion,
             @Value("${AWS_S3_BUCKET}") String bucket,
-            @Value("${videoops.retention.days:7}") int days,
+            PlanCatalog plans,
             @Value("${videoops.retention.batch-size:20}") int batch,
             @Value("${videoops.retention.dry-run:true}") boolean dryRun) {
         var service=deletion.getIfAvailable();
         if(service==null) throw new IllegalStateException("Retention requires the workspace delete service (auth and ownership enabled)");
-        return new RetentionCleanupService(jdbc,service,bucket,days,batch,dryRun);
+        return new RetentionCleanupService(jdbc,service,bucket,plans,batch,dryRun);
     }
 
     @Bean(name="videoopsCleanupTaskScheduler", defaultCandidate=false)

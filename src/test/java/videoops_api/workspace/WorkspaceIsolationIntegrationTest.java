@@ -460,4 +460,20 @@ class WorkspaceIsolationIntegrationTest {
         assertEquals("PENDING",jdbc.queryForObject("SELECT status FROM render_jobs WHERE id=?",String.class,id));
         assertTrue(Boolean.TRUE.equals(jdbc.queryForObject("SELECT worker_next_attempt_at > NOW() FROM render_jobs WHERE id=?",Boolean.class,id)));
     }
+
+    // ---- A6: when a finished job's files will be deleted ----
+    java.time.OffsetDateTime expiresAt(UUID id) throws Exception {
+        var result=mvc.perform(get(BASE+"/jobs/"+id).header("Authorization",ta)).andExpect(status().isOk()).andReturn();
+        String value=JsonPath.read(result.getResponse().getContentAsString(),"$.expiresAt");
+        return value==null?null:java.time.OffsetDateTime.parse(value);
+    }
+    @Test void finishedJobsShowWhenTheirFilesWillBeDeleted() throws Exception {
+        UUID done=complete(ta);UUID pending=job(ta,upload(ta));
+        var finishedAt=jdbc.queryForObject("SELECT updated_at FROM render_jobs WHERE id=?",java.time.OffsetDateTime.class,done);
+        assertEquals(finishedAt.plusDays(7).toInstant(),expiresAt(done).toInstant());
+        assertNull(expiresAt(pending));
+        mvc.perform(get(BASE+"/jobs").header("Authorization",ta)).andExpect(jsonPath("$.items[?(@.jobId=='"+done+"')].expiresAt").isNotEmpty());
+        jdbc.update("UPDATE videoops_users SET plan='PRO' WHERE id=?",a);
+        assertEquals(finishedAt.plusDays(30).toInstant(),expiresAt(done).toInstant());
+    }
 }

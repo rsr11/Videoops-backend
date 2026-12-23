@@ -197,7 +197,8 @@ class StorageCleanupIntegrationTest {
 
     // ---- A4: automatic deletion of finished jobs after the retention period ----
     @Autowired videoops_api.workspace.OwnedJobDeletionService deletion;
-    RetentionCleanupService retention(boolean dry){return new RetentionCleanupService(jdbc,deletion,BUCKET,7,100,dry);}
+    @Autowired videoops_api.plan.PlanCatalog plans;
+    RetentionCleanupService retention(boolean dry){return new RetentionCleanupService(jdbc,deletion,BUCKET,plans,100,dry);}
     UUID finished(String key,String status,int daysAgo){
         var job=creation.create(owner,key,VideoPreset.VERTICAL);
         if("COMPLETED".equals(status)){
@@ -261,8 +262,15 @@ class StorageCleanupIntegrationTest {
         retention(false).runOnce();assertTrue(jobDeleted(id));
     }
     @Test void retentionRejectsInvalidSettings(){
-        assertThrows(IllegalArgumentException.class,()->new RetentionCleanupService(jdbc,deletion,BUCKET,0,10,true));
-        assertThrows(IllegalArgumentException.class,()->new RetentionCleanupService(jdbc,deletion,BUCKET,7,0,true));
-        assertThrows(IllegalArgumentException.class,()->new RetentionCleanupService(jdbc,deletion," ",7,10,true));
+        assertThrows(IllegalArgumentException.class,()->new RetentionCleanupService(jdbc,deletion,BUCKET,plans,0,true));
+        assertThrows(IllegalArgumentException.class,()->new RetentionCleanupService(jdbc,deletion,BUCKET,plans,101,true));
+        assertThrows(IllegalArgumentException.class,()->new RetentionCleanupService(jdbc,deletion," ",plans,10,true));
+    }
+
+    @Test void retentionUsesTheOwnersPlan(){
+        jdbc.update("UPDATE videoops_users SET plan='PRO' WHERE id=?",owner);   // PRO keeps files for 30 days
+        UUID tenDays=finished(upload(false),"COMPLETED",10),fortyDays=finished(upload(false),"FAILED",40);
+        retention(false).runOnce();
+        assertFalse(jobDeleted(tenDays));assertTrue(jobDeleted(fortyDays));
     }
 }

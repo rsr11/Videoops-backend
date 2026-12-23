@@ -177,4 +177,43 @@ class GoogleAuthIntegrationTest {
         mvc.perform(post(PATH+"/challenge").header("Origin",ORIGIN).contentType(MediaType.APPLICATION_JSON).content("{}"))
             .andExpect(status().isTooManyRequests()).andExpect(header().string("Retry-After","60"));
     }
+
+    // ---- A2: new sign-ups stop at videoops.site.max-users (default 100); existing users still sign in ----
+    List<UUID> fillUsersTo(long target){
+        long count=jdbc.queryForObject("SELECT count(*) FROM videoops_users",Long.class);
+        if(count>=target) return List.of();
+        return jdbc.queryForList("""
+            INSERT INTO videoops_users(id,email,password_hash)
+            SELECT gen_random_uuid(), gen_random_uuid()||'@fixture.test','fixture-not-a-login-hash' FROM generate_series(1,?)
+            RETURNING id
+            """,UUID.class,target-count);
+    }
+    void removeUsers(List<UUID> ids){for(UUID id:ids) jdbc.update("DELETE FROM videoops_users WHERE id=?",id);}
+    long users(){return jdbc.queryForObject("SELECT count(*) FROM videoops_users",Long.class);}
+    @Test void newSignupIsRefusedAtTheUserLimitButExistingUsersSignIn() throws Exception {
+        String sub=subject(),email=email();
+        String before=me(login(sub,email));
+        var fixtures=fillUsersTo(100);
+        try {
+            var c=challenge();
+            submit(c,token(c,subject(),email())).andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("SIGNUPS_CLOSED")).andExpect(jsonPath("$.message").isString());
+            assertEquals(100,users());
+            assertEquals(before,me(login(sub,email)));   // an existing user still signs in
+        } finally { removeUsers(fixtures); }
+    }
+    @Test void concurrentSignupsCannotPassTheUserLimit() throws Exception {
+        var c1=challenge();var c2=challenge();
+        String t1=token(c1,subject(),email()),t2=token(c2,subject(),email());
+        var fixtures=fillUsersTo(99);
+        try(var pool=java.util.concurrent.Executors.newFixedThreadPool(2)){
+            var start=new java.util.concurrent.CountDownLatch(1);
+            var a=pool.submit(()->{start.await();return submit(c1,t1).andReturn().getResponse().getStatus();});
+            var b=pool.submit(()->{start.await();return submit(c2,t2).andReturn().getResponse().getStatus();});
+            start.countDown();
+            var results=new java.util.ArrayList<>(List.of(a.get(30,java.util.concurrent.TimeUnit.SECONDS),b.get(30,java.util.concurrent.TimeUnit.SECONDS)));
+            results.sort(Integer::compareTo);assertEquals(List.of(200,403),results);
+            assertEquals(100,users());
+        } finally { removeUsers(fixtures); }
+    }
 }

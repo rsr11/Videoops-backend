@@ -1,11 +1,11 @@
 
 package videoops_api.worker;
 
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Service;
 
 import videoops_api.job.FailureCode;
+import videoops_api.plan.JobPlanLookup;
 import videoops_api.video.VideoConversionService;
 import videoops_api.video.VideoProbeService;
 import videoops_api.video.VideoProcessingException;
@@ -27,7 +27,7 @@ public class WorkerTranscodeService {
     private final VideoConversionService converter;
     private final VideoValidationService validator;
     private final VideoProbeService probe;
-    private final int maxVideoSeconds;
+    private final JobPlanLookup plans;
 
     // Rounding in container metadata can report a 2:00 video as 120.02 s; allow half a second.
     static final double DURATION_TOLERANCE_SECONDS = 0.5;
@@ -37,16 +37,13 @@ public class WorkerTranscodeService {
             VideoConversionService converter,
             VideoValidationService validator,
             VideoProbeService probe,
-            @Value("${videoops.processing.max-video-seconds:120}") int maxVideoSeconds
+            JobPlanLookup plans
     ) {
-        if (maxVideoSeconds < 1 || maxVideoSeconds > 3600) {
-            throw new IllegalArgumentException("videoops.processing.max-video-seconds must be 1-3600");
-        }
         this.downloader = downloader;
         this.converter = converter;
         this.validator = validator;
         this.probe = probe;
-        this.maxVideoSeconds = maxVideoSeconds;
+        this.plans = plans;
     }
 
     public Path transcode(
@@ -91,6 +88,8 @@ public class WorkerTranscodeService {
                      new WorkerStageTimer(jobId, "ffprobe_source_check")) {
 
                 double seconds = probe.durationSeconds(input);
+                // The limit of the owner's plan (videoops.plans.<plan>.max-video-seconds).
+                int maxVideoSeconds = plans.limitsForJob(jobId).maxVideoSeconds();
                 if (seconds > maxVideoSeconds + DURATION_TOLERANCE_SECONDS) {
                     throw new VideoProcessingException(FailureCode.VIDEO_TOO_LONG,
                         "Source is " + seconds + " s; limit is " + maxVideoSeconds + " s");

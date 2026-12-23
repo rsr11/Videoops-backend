@@ -38,6 +38,7 @@ class WorkerTranscodeServiceTest {
     private VideoConversionService converter;
     private VideoValidationService validator;
     private VideoProbeService probe;
+    private videoops_api.plan.JobPlanLookup plans;
 
     private WorkerTranscodeService service;
     private UUID jobId;
@@ -60,13 +61,15 @@ class WorkerTranscodeServiceTest {
         validator = mock(VideoValidationService.class);
         probe = mock(VideoProbeService.class);
         when(probe.durationSeconds(any(Path.class))).thenReturn(10.0);
+        plans = mock(videoops_api.plan.JobPlanLookup.class);
+        when(plans.limitsForJob(any())).thenReturn(limits(120));
 
         service = new WorkerTranscodeService(
             downloader,
             converter,
             validator,
             probe,
-            120
+            plans
         );
     }
 
@@ -372,11 +375,16 @@ class WorkerTranscodeServiceTest {
         verifyNoInteractions(converter, validator);
     }
 
+    private static videoops_api.plan.PlanLimits limits(int maxVideoSeconds) {
+        return new videoops_api.plan.PlanLimits(30, 5, 1, maxVideoSeconds, 104857600L, 7);
+    }
+
     @Test
-    void invalidLengthLimitIsRejected() {
-        assertThrows(IllegalArgumentException.class,
-            () -> new WorkerTranscodeService(downloader, converter, validator, probe, 0));
-        assertThrows(IllegalArgumentException.class,
-            () -> new WorkerTranscodeService(downloader, converter, validator, probe, 3601));
+    void lengthLimitComesFromTheJobOwnersPlan() throws Exception {
+        mockDownload();
+        when(probe.durationSeconds(any(Path.class))).thenReturn(200.0);
+        when(plans.limitsForJob(jobId)).thenReturn(limits(300));
+        service.transcode(jobId, KEY, VideoPreset.VERTICAL, tempDir.resolve("job"));
+        verify(converter).convert(any(Path.class), any(Path.class), eq(VideoPreset.VERTICAL));
     }
 }
