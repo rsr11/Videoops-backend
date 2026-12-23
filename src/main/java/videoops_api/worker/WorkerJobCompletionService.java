@@ -49,6 +49,7 @@ public class WorkerJobCompletionService {
                 status = 'COMPLETED',
                 updated_at = NOW(),
                 error = NULL,
+                failure_code = NULL,
 
                 output_bucket = ?,
                 output_s3_key = ?,

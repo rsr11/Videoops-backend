@@ -2,6 +2,7 @@
 package videoops_api.video;
 
 import org.springframework.stereotype.Service;
+import videoops_api.job.FailureCode;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -20,7 +21,7 @@ public class VideoValidationService {
 
         if (!Files.isRegularFile(output)
                 || Files.size(output) == 0) {
-            throw new IOException(
+            throw new VideoProcessingException(FailureCode.PROCESSING_ERROR,
                 "Output video is missing or empty"
             );
         }
@@ -53,7 +54,7 @@ public class VideoValidationService {
                     process.destroyForcibly();
                     process.waitFor();
 
-                    throw new IOException(
+                    throw new VideoProcessingException(FailureCode.PROCESSING_ERROR,
                         "Video validation timed out"
                     );
                 }
@@ -66,7 +67,7 @@ public class VideoValidationService {
             String result = Files.readString(report);
 
             if (process.exitValue() != 0) {
-                throw new IOException(
+                throw new VideoProcessingException(FailureCode.PROCESSING_ERROR,
                     "ffprobe failed: " + result
                 );
             }
@@ -102,27 +103,27 @@ public class VideoValidationService {
 
                 if (width != preset.getWidth()
                         || height != preset.getHeight()) {
-                    throw new IOException(
+                    throw new VideoProcessingException(FailureCode.PROCESSING_ERROR,
                         "Incorrect output resolution"
                     );
                 }
 
                 if (!"h264".equals(codec)) {
-                    throw new IOException(
+                    throw new VideoProcessingException(FailureCode.PROCESSING_ERROR,
                         "Unexpected video codec: " + codec
                     );
                 }
 
                 if (!Double.isFinite(duration)
                         || duration <= 0) {
-                    throw new IOException(
+                    throw new VideoProcessingException(FailureCode.PROCESSING_ERROR,
                         "Invalid video duration"
                     );
                 }
 
             } catch (NumberFormatException |
                      NullPointerException e) {
-                throw new IOException(
+                throw new VideoProcessingException(FailureCode.PROCESSING_ERROR,
                     "Invalid or missing video metadata", e
                 );
             }

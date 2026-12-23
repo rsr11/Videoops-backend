@@ -35,6 +35,35 @@ public class WorkerSqsAcknowledgementService {
         }
     }
 
+    /**
+     * A FAILED job is final (permanent failure or all attempts used), so its message has
+     * nothing left to do. Deleting it stops pointless redeliveries until the dead-letter queue.
+     */
+    public boolean acknowledgeIfFailed(ReceivedRenderJob received) {
+        Objects.requireNonNull(received);
+        if (received.payload() == null || received.payload().jobId() == null
+                || received.payload().eventId() == null) {
+            throw new IllegalArgumentException("Valid job and event IDs required");
+        }
+        String receiptHandle = received.receiptHandle();
+        if (receiptHandle == null || receiptHandle.isBlank()) {
+            throw new IllegalArgumentException("Valid SQS receipt handle required");
+        }
+        Boolean failed = jdbcTemplate.queryForObject("""
+            SELECT EXISTS (
+                SELECT 1 FROM render_jobs AS j JOIN job_outbox AS o ON o.job_id = j.id
+                WHERE j.id = ? AND o.id = ? AND o.event_type = 'RENDER_REQUESTED'
+                  AND o.status = 'SENT' AND j.status = 'FAILED'
+            )
+            """, Boolean.class, received.payload().jobId(), received.payload().eventId());
+        if (!Boolean.TRUE.equals(failed)) {
+            return false;
+        }
+        sqsClient.deleteMessage(DeleteMessageRequest.builder()
+            .queueUrl(queueUrl).receiptHandle(receiptHandle).build());
+        return true;
+    }
+
     public boolean acknowledgeIfCompleted(
             ReceivedRenderJob received
     ) {

@@ -792,5 +792,53 @@ void shouldRejectOldHeartbeatAfterReclaim() {
     );
 }
 
+    // ---- A3: messages for FAILED jobs are acknowledged instead of redelivered ----
+    private WorkerSqsAcknowledgementService acknowledgements(SqsClient sqs) {
+        return new WorkerSqsAcknowledgementService(sqs, jdbcTemplate,
+            "https://sqs.ap-south-1.amazonaws.com/123456789012/videoops-render-dev");
+    }
 
+    private ReceivedRenderJob received(UUID jobId, UUID eventId) {
+        return new ReceivedRenderJob("message-123", "receipt-123",
+            new RenderJobMessage(1, "RENDER_REQUESTED", eventId, jobId));
+    }
+
+    @Test
+    void shouldAcknowledgeMessageOfPermanentlyFailedJob() {
+        VideoJob job = createCloudJob();
+        UUID eventId = markEventSent(job.id());
+        WorkerJobInput claimed = claimService.claim(job.id(), eventId).orElseThrow();
+        assertTrue(claimService.recordFailure(job.id(), claimed.claimToken(),
+            videoops_api.job.FailureCode.UNREADABLE_VIDEO, "Processing error"));
+
+        SqsClient sqs = mock(SqsClient.class);
+        assertTrue(acknowledgements(sqs).acknowledgeIfFailed(received(job.id(), eventId)));
+        verify(sqs).deleteMessage(any(DeleteMessageRequest.class));
+    }
+
+    @Test
+    void shouldNotAcknowledgeJobThatWillBeRetried() {
+        VideoJob job = createCloudJob();
+        UUID eventId = markEventSent(job.id());
+        WorkerJobInput claimed = claimService.claim(job.id(), eventId).orElseThrow();
+        assertTrue(claimService.recordFailure(job.id(), claimed.claimToken(),
+            videoops_api.job.FailureCode.PROCESSING_ERROR, "Processing error"));
+
+        SqsClient sqs = mock(SqsClient.class);
+        assertFalse(acknowledgements(sqs).acknowledgeIfFailed(received(job.id(), eventId)));
+        verify(sqs, org.mockito.Mockito.never()).deleteMessage(any(DeleteMessageRequest.class));
+    }
+
+    @Test
+    void shouldNotAcknowledgeFailedJobForAnotherEvent() {
+        VideoJob job = createCloudJob();
+        UUID eventId = markEventSent(job.id());
+        WorkerJobInput claimed = claimService.claim(job.id(), eventId).orElseThrow();
+        assertTrue(claimService.recordFailure(job.id(), claimed.claimToken(),
+            videoops_api.job.FailureCode.VIDEO_TOO_LONG, "Processing error"));
+
+        SqsClient sqs = mock(SqsClient.class);
+        assertFalse(acknowledgements(sqs).acknowledgeIfFailed(received(job.id(), UUID.randomUUID())));
+        verify(sqs, org.mockito.Mockito.never()).deleteMessage(any(DeleteMessageRequest.class));
+    }
 }

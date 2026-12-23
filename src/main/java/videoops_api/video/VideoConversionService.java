@@ -2,6 +2,7 @@
 package videoops_api.video;
 
 import org.springframework.stereotype.Service;
+import videoops_api.job.FailureCode;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -65,15 +66,17 @@ public class VideoConversionService {
                 process.destroyForcibly();
                 process.waitFor();
 
-                throw new IOException(
+                throw new VideoProcessingException(
+                    FailureCode.TIMED_OUT,
                     "FFmpeg processing timed out"
                 );
             }
 
             if (process.exitValue() != 0) {
-                throw new IOException(
-                    "FFmpeg failed: " +
-                    Files.readString(logFile)
+                String log = Files.readString(logFile);
+                throw new VideoProcessingException(
+                    VideoProcessingException.classifyFfmpegLog(log),
+                    "FFmpeg failed: " + log
                 );
             }
 

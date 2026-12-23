@@ -5,6 +5,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import videoops_api.video.VideoPreset;
 
+import videoops_api.job.FailureCode;
+
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -29,6 +31,7 @@ public class WorkerJobClaimService {
                 status = 'PROCESSING',
                 updated_at = NOW(),
                 error = NULL,
+                failure_code = NULL,
                 worker_claim_token = ?,
                 worker_lease_until = NOW() + (? * INTERVAL '1 second'),
                 worker_attempt_count = j.worker_attempt_count + 1
@@ -73,19 +76,27 @@ public class WorkerJobClaimService {
     // Called only after a worker has claimed a job and processing failed.
     // A stale worker cannot release or fail a newer claim.
     public boolean recordFailure(UUID jobId, UUID claimToken, String reason) {
+        return recordFailure(jobId, claimToken, FailureCode.UNKNOWN, reason);
+    }
+
+    // reason is internal (render_jobs.error); code is what users see once the job is FAILED.
+    // A permanent code (see FailureCode.permanent) fails the job now instead of retrying.
+    public boolean recordFailure(UUID jobId, UUID claimToken, FailureCode code, String reason) {
         Objects.requireNonNull(jobId);
         Objects.requireNonNull(claimToken);
+        Objects.requireNonNull(code);
         String safeReason = reason == null || reason.isBlank()
             ? "Video processing failed"
             : reason.substring(0, Math.min(reason.length(), 300));
 
         String sql = """
             UPDATE render_jobs SET
-                status = CASE WHEN worker_attempt_count >= ? THEN 'FAILED' ELSE 'PENDING' END,
+                status = CASE WHEN worker_attempt_count >= ? OR ? THEN 'FAILED' ELSE 'PENDING' END,
                 error = ?,
+                failure_code = ?,
                 updated_at = NOW(),
                 worker_next_attempt_at = CASE
-                    WHEN worker_attempt_count >= ? THEN worker_next_attempt_at
+                    WHEN worker_attempt_count >= ? OR ? THEN worker_next_attempt_at
                     ELSE NOW() + (
                         CASE worker_attempt_count
                             WHEN 1 THEN 30 WHEN 2 THEN 60
@@ -101,8 +112,11 @@ public class WorkerJobClaimService {
             """;
         return jdbcTemplate.update(sql,
             WorkerProcessingPolicy.MAX_ATTEMPTS,
+            code.permanent(),
             safeReason,
+            code.name(),
             WorkerProcessingPolicy.MAX_ATTEMPTS,
+            code.permanent(),
             jobId, claimToken) == 1;
     }
 
@@ -113,6 +127,8 @@ public class WorkerJobClaimService {
             UPDATE render_jobs SET
                 status = 'FAILED',
                 error = COALESCE(error, 'Processing attempts exhausted'),
+                -- The last attempt crashed or lost its lease without recording a reason.
+                failure_code = COALESCE(failure_code, 'PROCESSING_ERROR'),
                 updated_at = NOW(),
                 worker_claim_token = NULL,
                 worker_lease_until = NULL

@@ -350,4 +350,114 @@ class WorkspaceIsolationIntegrationTest {
         assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
             ()->jdbc.update("UPDATE render_jobs SET deleted_at=NOW() WHERE id=?",id));
     }
+
+    // ---- Failure reason (feature 2) ----
+    /** Claims the job through the real worker service; returns the claim token. */
+    UUID claim(UUID id) {
+        UUID event=jdbc.queryForObject("SELECT id FROM job_outbox WHERE job_id=?",UUID.class,id);
+        jdbc.update("UPDATE job_outbox SET status='SENT',sent_at=NOW(),locked_until=NULL WHERE id=?",event);
+        jdbc.update("UPDATE render_jobs SET worker_next_attempt_at=NOW() - INTERVAL '1 second' WHERE id=?",id);
+        return new WorkerJobClaimService(jdbc).claim(id,event).orElseThrow().claimToken();
+    }
+    /** Fails the job on its last allowed attempt with the given code and a deliberately "leaky" internal reason. */
+    UUID failed(String bearer,videoops_api.job.FailureCode code) throws Exception {
+        UUID id=job(bearer,upload(bearer));
+        UUID token=claim(id);
+        jdbc.update("UPDATE render_jobs SET worker_attempt_count=? WHERE id=?",videoops_api.worker.WorkerProcessingPolicy.MAX_ATTEMPTS,id);
+        assertTrue(new WorkerJobClaimService(jdbc).recordFailure(id,token,code,
+            "FFmpeg failed: moov atom not found in /tmp/videoops/secret-path/original.mp4"));
+        assertEquals("FAILED",jdbc.queryForObject("SELECT status FROM render_jobs WHERE id=?",String.class,id));
+        return id;
+    }
+    @Test void failedJobReturnsSafeCodeAndReasonOnly() throws Exception {
+        for(var code:videoops_api.job.FailureCode.values()){
+            UUID id=failed(ta,code);
+            var result=mvc.perform(get(BASE+"/jobs/"+id).header("Authorization",ta)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("FAILED"))
+                .andExpect(jsonPath("$.failureCode").value(code.name()))
+                .andExpect(jsonPath("$.failureReason").value(code.message())).andReturn();
+            String body=result.getResponse().getContentAsString();
+            assertFalse(body.contains("moov")||body.contains("/tmp")||body.contains("FFmpeg"),body);
+        }
+        mvc.perform(get(BASE+"/jobs?status=FAILED").header("Authorization",ta)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.items.length()").value(videoops_api.job.FailureCode.values().length))
+            .andExpect(jsonPath("$.items[0].failureCode").isString())
+            .andExpect(jsonPath("$.items[0].failureReason").isString());
+    }
+    @Test void nonFailedJobsHaveNoFailureReason() throws Exception {
+        UUID pending=job(ta,upload(ta));
+        UUID done=complete(ta);
+        for(UUID id:List.of(pending,done)){
+            mvc.perform(get(BASE+"/jobs/"+id).header("Authorization",ta)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.failureCode").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.failureReason").value(org.hamcrest.Matchers.nullValue()));
+        }
+    }
+    @Test void retryableFailureIsHiddenUntilFinalAndClearedOnNextClaim() throws Exception {
+        UUID id=job(ta,upload(ta));
+        UUID token=claim(id);
+        assertTrue(new WorkerJobClaimService(jdbc).recordFailure(id,token,videoops_api.job.FailureCode.PROCESSING_ERROR,"temporary"));
+        assertEquals("PENDING",jdbc.queryForObject("SELECT status FROM render_jobs WHERE id=?",String.class,id));
+        mvc.perform(get(BASE+"/jobs/"+id).header("Authorization",ta))
+            .andExpect(jsonPath("$.failureCode").value(org.hamcrest.Matchers.nullValue()));
+        claim(id);
+        assertNull(jdbc.queryForObject("SELECT failure_code FROM render_jobs WHERE id=?",String.class,id));
+    }
+    @Test void successfulRetryClearsEarlierFailureCode() throws Exception {
+        String key=upload(ta);
+        UUID id=job(ta,key);
+        UUID token=claim(id);
+        assertTrue(new WorkerJobClaimService(jdbc).recordFailure(id,token,videoops_api.job.FailureCode.PROCESSING_ERROR,"x"));
+        UUID event=jdbc.queryForObject("SELECT id FROM job_outbox WHERE job_id=?",UUID.class,id);
+        UUID second=claim(id);
+        assertTrue(new WorkerJobCompletionService(jdbc).complete(id,event,second,
+            new S3UploadedOutput(BUCKET,"outputs/"+id+"/"+second+"/vertical.mp4",2048L,"\"output-etag\"")));
+        assertNull(jdbc.queryForObject("SELECT failure_code FROM render_jobs WHERE id=?",String.class,id));
+    }
+    @Test void crashOnLastAttemptIsReportedAsProcessingFailed() throws Exception {
+        UUID id=job(ta,upload(ta));
+        claim(id);
+        jdbc.update("UPDATE render_jobs SET worker_attempt_count=?, worker_lease_until=NOW() - INTERVAL '1 second' WHERE id=?",
+            videoops_api.worker.WorkerProcessingPolicy.MAX_ATTEMPTS,id);
+        assertTrue(new WorkerJobClaimService(jdbc).failExpiredExhausted()>=1);
+        mvc.perform(get(BASE+"/jobs/"+id).header("Authorization",ta)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.status").value("FAILED"))
+            .andExpect(jsonPath("$.failureCode").value("PROCESSING_ERROR"));
+    }
+    @Test void jobFailedBeforeV17ShowsUnknownAndNoRawError() throws Exception {
+        UUID id=job(ta,upload(ta));
+        jdbc.update("UPDATE render_jobs SET status='FAILED', error='java.io.IOException: FFmpeg failed at /tmp/secret', failure_code=NULL WHERE id=?",id);
+        var result=mvc.perform(get(BASE+"/jobs/"+id).header("Authorization",ta)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.failureCode").value("UNKNOWN"))
+            .andExpect(jsonPath("$.failureReason").value(videoops_api.job.FailureCode.UNKNOWN.message())).andReturn();
+        assertFalse(result.getResponse().getContentAsString().contains("/tmp"));
+    }
+    @Test void databaseRejectsUnknownFailureCode() throws Exception {
+        UUID id=job(ta,upload(ta));
+        assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+            ()->jdbc.update("UPDATE render_jobs SET failure_code='RAW_FFMPEG_TEXT' WHERE id=?",id));
+    }
+
+    // ---- A3: failures a retry cannot fix fail on the first attempt ----
+    @Test void permanentFailuresFailOnTheFirstAttempt() throws Exception {
+        for(var code:List.of(videoops_api.job.FailureCode.VIDEO_TOO_LONG,videoops_api.job.FailureCode.UNREADABLE_VIDEO,videoops_api.job.FailureCode.TIMED_OUT)){
+            UUID id=job(ta,upload(ta));
+            UUID token=claim(id);
+            assertTrue(new WorkerJobClaimService(jdbc).recordFailure(id,token,code,"internal detail"));
+            assertEquals("FAILED",jdbc.queryForObject("SELECT status FROM render_jobs WHERE id=?",String.class,id));
+            assertEquals(1,jdbc.queryForObject("SELECT worker_attempt_count FROM render_jobs WHERE id=?",Integer.class,id));
+            mvc.perform(get(BASE+"/jobs/"+id).header("Authorization",ta)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("FAILED"))
+                .andExpect(jsonPath("$.failureCode").value(code.name()));
+            UUID event=jdbc.queryForObject("SELECT id FROM job_outbox WHERE job_id=?",UUID.class,id);
+            assertTrue(new WorkerJobClaimService(jdbc).claim(id,event).isEmpty(),"a failed job is never claimed again");
+        }
+    }
+    @Test void temporaryFailureIsRetriedWithBackoff() throws Exception {
+        UUID id=job(ta,upload(ta));
+        UUID token=claim(id);
+        assertTrue(new WorkerJobClaimService(jdbc).recordFailure(id,token,videoops_api.job.FailureCode.PROCESSING_ERROR,"S3 timeout"));
+        assertEquals("PENDING",jdbc.queryForObject("SELECT status FROM render_jobs WHERE id=?",String.class,id));
+        assertTrue(Boolean.TRUE.equals(jdbc.queryForObject("SELECT worker_next_attempt_at > NOW() FROM render_jobs WHERE id=?",Boolean.class,id)));
+    }
 }

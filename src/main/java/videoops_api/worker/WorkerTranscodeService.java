@@ -1,10 +1,14 @@
 
 package videoops_api.worker;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Service;
 
+import videoops_api.job.FailureCode;
 import videoops_api.video.VideoConversionService;
+import videoops_api.video.VideoProbeService;
+import videoops_api.video.VideoProcessingException;
 import videoops_api.video.VideoValidationService;
 import videoops_api.video.VideoPreset;
 
@@ -22,15 +26,27 @@ public class WorkerTranscodeService {
     private final S3VideoDownloadService downloader;
     private final VideoConversionService converter;
     private final VideoValidationService validator;
+    private final VideoProbeService probe;
+    private final int maxVideoSeconds;
+
+    // Rounding in container metadata can report a 2:00 video as 120.02 s; allow half a second.
+    static final double DURATION_TOLERANCE_SECONDS = 0.5;
 
     public WorkerTranscodeService(
             S3VideoDownloadService downloader,
             VideoConversionService converter,
-            VideoValidationService validator
+            VideoValidationService validator,
+            VideoProbeService probe,
+            @Value("${videoops.processing.max-video-seconds:120}") int maxVideoSeconds
     ) {
+        if (maxVideoSeconds < 1 || maxVideoSeconds > 3600) {
+            throw new IllegalArgumentException("videoops.processing.max-video-seconds must be 1-3600");
+        }
         this.downloader = downloader;
         this.converter = converter;
         this.validator = validator;
+        this.probe = probe;
+        this.maxVideoSeconds = maxVideoSeconds;
     }
 
     public Path transcode(
@@ -69,7 +85,20 @@ public class WorkerTranscodeService {
                 timer.success();
             }
 
-            // 2. Convert using existing FFmpeg engine
+            // 2. Check the source on the server before spending time converting it.
+            //    Unreadable files and videos over the limit fail now and are not retried.
+            try (WorkerStageTimer timer =
+                     new WorkerStageTimer(jobId, "ffprobe_source_check")) {
+
+                double seconds = probe.durationSeconds(input);
+                if (seconds > maxVideoSeconds + DURATION_TOLERANCE_SECONDS) {
+                    throw new VideoProcessingException(FailureCode.VIDEO_TOO_LONG,
+                        "Source is " + seconds + " s; limit is " + maxVideoSeconds + " s");
+                }
+                timer.success();
+            }
+
+            // 3. Convert using existing FFmpeg engine
             try (WorkerStageTimer timer =
                      new WorkerStageTimer(jobId, "ffmpeg_conversion")) {
 
@@ -77,7 +106,7 @@ public class WorkerTranscodeService {
                 timer.success();
             }
 
-            // 3. Validate using existing FFprobe service
+            // 4. Validate using existing FFprobe service
             try (WorkerStageTimer timer =
                      new WorkerStageTimer(jobId, "ffprobe_validation")) {
 
@@ -85,10 +114,10 @@ public class WorkerTranscodeService {
                 timer.success();
             }
 
-            // 4. Original is no longer needed
+            // 5. Original is no longer needed
             Files.deleteIfExists(input);
 
-            // 5. Return output for later S3 upload
+            // 6. Return output for later S3 upload
             return output;
 
         } catch (IOException |

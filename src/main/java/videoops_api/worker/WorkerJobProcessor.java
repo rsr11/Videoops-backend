@@ -6,6 +6,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Service;
 
+import videoops_api.job.FailureCode;
+
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -61,6 +63,10 @@ public class WorkerJobProcessor {
             log.info("Already completed job {}; duplicate acknowledged", jobId);
             return true;
         }
+        if (acknowledgements.acknowledgeIfFailed(received)) {
+            log.info("Job {} already failed; message acknowledged", jobId);
+            return true;
+        }
 
         var maybeJob = claims.claim(jobId, eventId);
         if (maybeJob.isEmpty()) {
@@ -69,6 +75,8 @@ public class WorkerJobProcessor {
         }
         WorkerJobInput job = maybeJob.get();
         boolean committed = false;
+        // Fallback reason if the failure carries no code of its own (see FailureCode.classify).
+        FailureCode stageFailure = FailureCode.UNKNOWN;
         try (WorkerStageTimer total = new WorkerStageTimer(jobId, "claimed_job_total")) {
             if (!expectedBucket.equals(job.sourceBucket())) {
                 throw new IllegalStateException("Untrusted source bucket for job " + jobId);
@@ -80,6 +88,7 @@ public class WorkerJobProcessor {
                 Path directory = Files.createTempDirectory(workRoot, "job-" + jobId + "-");
                 try {
                     Path output;
+                    stageFailure = FailureCode.PROCESSING_ERROR;
                     try (WorkerStageTimer timer = new WorkerStageTimer(jobId, "download_convert_validate")) {
                         output = transcoder.transcode(
     jobId,
@@ -91,12 +100,14 @@ public class WorkerJobProcessor {
                     }
                     lease.assertOwned();
                     S3UploadedOutput uploaded;
+                    stageFailure = FailureCode.PROCESSING_ERROR;
                     try (WorkerStageTimer timer = new WorkerStageTimer(jobId, "s3_output_upload")) {
                         uploaded = uploader.upload(jobId, job.claimToken(), job.preset(), output);
                         timer.success();
                     }
                     lease.assertOwned();
 
+                    stageFailure = FailureCode.PROCESSING_ERROR;
                     try (WorkerStageTimer timer = new WorkerStageTimer(jobId, "database_completion")) {
                         if (!completion.complete(jobId, eventId, job.claimToken(), uploaded)) {
                             throw new IllegalStateException("Completion rejected for job " + jobId);
@@ -122,8 +133,10 @@ public class WorkerJobProcessor {
         } catch (IOException | InterruptedException | RuntimeException error) {
             if (!committed) {
                 try {
+                    FailureCode code = FailureCode.classify(error, stageFailure);
                     boolean recorded = claims.recordFailure(
-                        jobId, job.claimToken(), "Processing error: " + error.getClass().getSimpleName());
+                        jobId, job.claimToken(), code,
+                        "Processing error: " + code + " (" + error.getClass().getSimpleName() + ")");
                     if (!recorded) {
                         log.warn("Failure for job {} could not change claim (stale/expired lease)", jobId);
                     }
