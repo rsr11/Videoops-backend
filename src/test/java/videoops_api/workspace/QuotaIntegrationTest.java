@@ -49,8 +49,9 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @SpringBootTest(properties={"videoops.auth.enabled=true", "videoops.ownership.enabled=true",
-    "videoops.quota.enabled=true", "videoops.quota.daily-jobs=3", "videoops.quota.monthly-jobs=4",
-    "videoops.quota.active-jobs=2", "videoops.quota.daily-uploads=3", "videoops.quota.daily-upload-bytes=2048",
+    "videoops.quota.enabled=true", "videoops.plans.free.daily-jobs=3", "videoops.plans.free.monthly-jobs=4",
+    "videoops.plans.free.active-jobs=2", "videoops.quota.daily-uploads=3", "videoops.quota.daily-upload-bytes=2048",
+    "videoops.plans.pro.max-upload-bytes=1000",
     "videoops.rate.login-per-minute=3", "videoops.rate.register-per-minute=2", "videoops.rate.workspace-per-minute=60",
     "server.address=127.0.0.1", "AWS_S3_BUCKET=videoops-isolation-test",
     "videoops.outbox.dispatcher.enabled=false", "videoops.dispatch.manual.enabled=false",
@@ -167,10 +168,13 @@ class QuotaIntegrationTest {
     @Test void monthlyJobsLimit() {
         // Independent policy with daily > monthly, so this also works on the first day of a month.
         seed(4,0,0);
-        var policy=new videoops_api.quota.QuotaService(jdbc,10,4,3,10,5000);
-        var error=assertThrows(org.springframework.web.server.ResponseStatusException.class,()->
+        var plans=new videoops_api.plan.PlanCatalog(new org.springframework.mock.env.MockEnvironment()
+            .withProperty("videoops.plans.free.daily-jobs","10").withProperty("videoops.plans.free.monthly-jobs","4")
+            .withProperty("videoops.plans.free.active-jobs","3"));
+        var policy=new videoops_api.quota.QuotaService(jdbc,plans,10,5000,200);
+        var error=assertThrows(videoops_api.api.ApiException.class,()->
             new org.springframework.transaction.support.TransactionTemplate(transactions).executeWithoutResult(tx->policy.reserveJob(a)));
-        assertEquals(429,error.getStatusCode().value());assertTrue(error.getReason().contains("Monthly"));
+        assertEquals(429,error.getStatusCode().value());assertEquals("MONTHLY_JOBS",error.code());
     }
     @Test void rejectedJobDoesNotConsumeQuota() throws Exception {
         String key=upload(ta);
@@ -266,5 +270,104 @@ class QuotaIntegrationTest {
         }
         jdbc.update("UPDATE videoops_daily_usage SET uploads=0,upload_bytes=0 WHERE owner_id=?",a);
         assertEquals(429,jobStatus(ta,upload(ta)));
+    }
+
+    // ---- A1/A2/A6: limits by plan, site-wide limits, pause switch, stable error codes ----
+    @Autowired videoops_api.plan.JobPlanLookup jobPlans;
+    org.springframework.test.web.servlet.ResultActions postJob(String bearer,String key) throws Exception {
+        return mvc.perform(post(BASE+"/jobs").header("Authorization",bearer).contentType(MediaType.APPLICATION_JSON).content(jobBody(key)));
+    }
+    org.springframework.test.web.servlet.ResultActions postUpload(String bearer,long size) throws Exception {
+        return mvc.perform(post(BASE+"/uploads").header("Authorization",bearer).contentType(MediaType.APPLICATION_JSON).content("{\"sizeBytes\":"+size+"}"));
+    }
+    void siteJobsToday(int jobs){
+        jdbc.update("""
+            INSERT INTO videoops_site_usage(usage_day,jobs) VALUES ((clock_timestamp() AT TIME ZONE 'UTC')::date,?)
+            ON CONFLICT(usage_day) DO UPDATE SET jobs=EXCLUDED.jobs
+            """,jobs);
+    }
+    void setPaused(boolean paused){jdbc.update("UPDATE videoops_site_settings SET paused=?,updated_at=now()",paused);}
+    @Test void usageShowsThePlanAndItsLimits() throws Exception {
+        mvc.perform(get(BASE+"/usage").header("Authorization",ta)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.plan").value("FREE")).andExpect(jsonPath("$.dailyJobLimit").value(3))
+            .andExpect(jsonPath("$.monthlyJobLimit").value(4)).andExpect(jsonPath("$.activeJobLimit").value(2))
+            .andExpect(jsonPath("$.maxVideoSeconds").value(120)).andExpect(jsonPath("$.maxUploadBytes").value(104857600))
+            .andExpect(jsonPath("$.retentionDays").value(7)).andExpect(jsonPath("$.paused").value(false))
+            .andExpect(jsonPath("$.dailyUploadLimit").value(3)).andExpect(jsonPath("$.jobsToday").value(0));
+    }
+    @Test void limitsFollowTheUsersPlan() throws Exception {
+        String key=upload(ta);   // upload while FREE: this class lowers PRO's upload size limit to 1000 bytes
+        jdbc.update("UPDATE videoops_users SET plan='PRO' WHERE id=?",a);
+        mvc.perform(get(BASE+"/usage").header("Authorization",ta)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.plan").value("PRO")).andExpect(jsonPath("$.dailyJobLimit").value(50))
+            .andExpect(jsonPath("$.maxVideoSeconds").value(300)).andExpect(jsonPath("$.retentionDays").value(30));
+        jdbc.update("UPDATE videoops_daily_usage SET jobs=3 WHERE owner_id=?",a);   // the upload created today's row
+        postJob(ta,key).andExpect(status().isCreated());   // a FREE user would be at the daily limit of 3
+        assertEquals(300,jobPlans.limitsForJob(jdbc.queryForObject("SELECT id FROM render_jobs WHERE owner_id=?",UUID.class,a)).maxVideoSeconds());
+    }
+    @Test void dailyJobLimitHasCode() throws Exception {
+        seed(3,0,0);
+        postJob(ta,upload(ta)).andExpect(status().isTooManyRequests()).andExpect(jsonPath("$.code").value("DAILY_JOBS"))
+            .andExpect(jsonPath("$.message").isString()).andExpect(header().string("Cache-Control","no-store"));
+    }
+    @Test void activeJobLimitHasCode() throws Exception {
+        String key=upload(ta);job(ta,key);job(ta,key);
+        postJob(ta,key).andExpect(status().isTooManyRequests()).andExpect(jsonPath("$.code").value("ACTIVE_JOBS"));
+    }
+    @Test void dailyUploadLimitHasCode() throws Exception {
+        for(int i=0;i<3;i++) postUpload(ta,1).andExpect(status().isCreated());
+        postUpload(ta,1).andExpect(status().isTooManyRequests()).andExpect(jsonPath("$.code").value("DAILY_UPLOADS"));
+        upload(tb);upload(tb);   // 2 x 1024 bytes = the daily byte limit
+        postUpload(tb,1).andExpect(status().isTooManyRequests()).andExpect(jsonPath("$.code").value("DAILY_UPLOADS"));
+    }
+    @Test void uploadLargerThanThePlanAllowsIsRefused() throws Exception {
+        jdbc.update("UPDATE videoops_users SET plan='PRO' WHERE id=?",a);   // pro max-upload-bytes=1000 in this test
+        postUpload(ta,1024).andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("UPLOAD_TOO_LARGE"));
+        postUpload(ta,1000).andExpect(status().isCreated());
+    }
+    @Test void siteDailyLimitStopsEveryoneAndChangesNoCounters() throws Exception {
+        String ka=upload(ta),kb=upload(tb);
+        siteJobsToday(200);
+        try {
+            postJob(ta,ka).andExpect(status().isTooManyRequests()).andExpect(jsonPath("$.code").value("SITE_BUSY"));
+            postJob(tb,kb).andExpect(status().isTooManyRequests()).andExpect(jsonPath("$.code").value("SITE_BUSY"));
+            assertEquals(0,quota.usage(a).jobsToday());assertEquals(0,quota.usage(a).activeJobs());
+        } finally { jdbc.update("DELETE FROM videoops_site_usage"); }
+    }
+    @Test void siteLimitHoldsForConcurrentRequests() throws Exception {
+        String ka=upload(ta),kb=upload(tb);
+        siteJobsToday(199);
+        try(var pool=java.util.concurrent.Executors.newFixedThreadPool(2)){
+            var start=new java.util.concurrent.CountDownLatch(1);
+            var first=pool.submit(()->{start.await();return jobStatus(ta,ka);});
+            var second=pool.submit(()->{start.await();return jobStatus(tb,kb);});
+            start.countDown();
+            var results=new java.util.ArrayList<>(List.of(first.get(30,java.util.concurrent.TimeUnit.SECONDS),second.get(30,java.util.concurrent.TimeUnit.SECONDS)));
+            results.sort(Integer::compareTo);assertEquals(List.of(201,429),results);
+            assertEquals(200,jdbc.queryForObject("SELECT jobs FROM videoops_site_usage",Integer.class));
+        } finally { jdbc.update("DELETE FROM videoops_site_usage"); }
+    }
+    @Test void jobsCountTowardsTheSiteTotal() throws Exception {
+        jdbc.update("DELETE FROM videoops_site_usage");
+        job(ta,upload(ta));job(tb,upload(tb));
+        assertEquals(2,jdbc.queryForObject("SELECT jobs FROM videoops_site_usage",Integer.class));
+        jdbc.update("DELETE FROM videoops_site_usage");
+    }
+    @Test void pauseStopsNewWorkButNotReadingOrDeleting() throws Exception {
+        UUID finished=job(ta,upload(ta));
+        jdbc.update("UPDATE render_jobs SET status='FAILED' WHERE id=?",finished);
+        long uploads=quota.usage(a).uploadsToday();
+        setPaused(true);
+        try {
+            postUpload(ta,1).andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value("PAUSED"));
+            String key=jdbc.queryForObject("SELECT source_s3_key FROM render_jobs WHERE id=?",String.class,finished);
+            postJob(ta,key).andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value("PAUSED"));
+            mvc.perform(get(BASE+"/usage").header("Authorization",ta)).andExpect(status().isOk()).andExpect(jsonPath("$.paused").value(true));
+            mvc.perform(get(BASE+"/jobs").header("Authorization",ta)).andExpect(status().isOk());
+            mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete(BASE+"/jobs/"+finished)
+                .header("Authorization",ta)).andExpect(status().isNoContent());
+            assertEquals(uploads,quota.usage(a).uploadsToday());
+        } finally { setPaused(false); }
+        postUpload(ta,1).andExpect(status().isCreated());
     }
 }
