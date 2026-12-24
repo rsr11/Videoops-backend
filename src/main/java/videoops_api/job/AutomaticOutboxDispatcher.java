@@ -1,4 +1,3 @@
-
 package videoops_api.job;
 
 import org.slf4j.Logger;
@@ -50,7 +49,7 @@ public class AutomaticOutboxDispatcher {
         fixedDelayString =
             "${videoops.outbox.dispatcher.poll-delay-ms:5000}",
         initialDelayString =
-            "${videoops.outbox.dispatcher.poll-delay-ms:5000}"
+            "${videoops.outbox.dispatcher.initial-delay-ms:${videoops.outbox.dispatcher.poll-delay-ms:5000}}"
     )
     public void dispatchBatch() {
 

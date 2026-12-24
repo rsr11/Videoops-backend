@@ -14,7 +14,9 @@ import software.amazon.awssdk.services.sqs.model.SqsException;
 
 import java.io.IOException;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
 
 @Component
 @Profile("worker")
@@ -30,6 +32,30 @@ public class WorkerPollingLoop implements SmartLifecycle {
     private SqsClient readinessClient;
     private String queueUrl;
     private boolean readinessEnabled;
+    // Expiry sweep: on every received message, otherwise at most once per interval, so an empty queue
+    // does not wake the database on every 20-second long poll.
+    static final long DEFAULT_EXPIRY_SWEEP_INTERVAL_MS = 3_600_000L;
+    private long expirySweepIntervalNanos = TimeUnit.MILLISECONDS.toNanos(DEFAULT_EXPIRY_SWEEP_INTERVAL_MS);
+    LongSupplier nanoClock = System::nanoTime; // replaceable in tests
+    private boolean swept;
+    private long lastSweepNanos;
+
+    @Autowired
+    void configureExpirySweep(@Value("${videoops.worker.expiry-sweep-interval-ms:3600000}") long intervalMs) {
+        if (intervalMs < 60_000L || intervalMs > 86_400_000L)
+            throw new IllegalStateException("videoops.worker.expiry-sweep-interval-ms must be between 1 minute and 1 day");
+        this.expirySweepIntervalNanos = TimeUnit.MILLISECONDS.toNanos(intervalMs);
+    }
+
+    // Fails jobs whose last attempt crashed or lost its lease. Called from the polling thread only.
+    void sweepExpired(boolean messageArrived) {
+        long now = nanoClock.getAsLong();
+        if (messageArrived || !swept || now - lastSweepNanos >= expirySweepIntervalNanos) {
+            claims.failExpiredExhausted();
+            swept = true;
+            lastSweepNanos = now;
+        }
+    }
 
     @Autowired
     void configureReadiness(SqsClient client,
@@ -59,9 +85,10 @@ public class WorkerPollingLoop implements SmartLifecycle {
 
     // One cycle, separately testable without activating a background thread.
     public void pollOnce() throws InterruptedException {
-        claims.failExpiredExhausted();
         // Propagate receive/validation failures to the loop's bounded backoff.
         Optional<ReceivedRenderJob> maybeMessage = receiver.receiveOne();
+        // Only touch the database when there is work, or when the hourly sweep is due.
+        sweepExpired(maybeMessage.isPresent());
         if (maybeMessage.isEmpty()) return;
         // A message received during shutdown will become visible again. Do not claim it.
         if (Thread.currentThread() == pollingThread && !running.get()) return;
