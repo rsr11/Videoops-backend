@@ -40,3 +40,6 @@ build/
 !.env.example
 # Local Compose values (copy compose.videoops.env.example)
 compose.videoops.env
+# Production server files (deploy/README.md)
+deploy/*.env
+deploy/site/

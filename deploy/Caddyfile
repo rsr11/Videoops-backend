@@ -1,0 +1,37 @@
+# VideoOps public site. Caddy gets and renews the https certificate for this name automatically
+# (the DNS A record must point to this server, and ports 80 and 443 must be open).
+videoops.rajeshwar.in {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		# SAMEORIGIN, not DENY: the Google sign-in button lives in a same-origin frame (google-button.html).
+		X-Frame-Options "SAMEORIGIN"
+		-Server
+	}
+
+	# Health and other actuator endpoints stay internal (Docker's health check calls the API directly).
+	@actuator path /actuator /actuator/*
+	handle @actuator {
+		respond 404
+	}
+
+	# The API. Caddy sends the real client address in X-Forwarded-For; the API trusts it only from this network.
+	handle /api/* {
+		reverse_proxy api:8080
+	}
+
+	# The Angular app. Unknown paths fall back to index.html so page refreshes work.
+	handle {
+		root * /srv/site
+		# Angular's built files carry a content hash (main-ABCD1234.js), so they can be cached for a year.
+		@hashed path_regexp -[A-Za-z0-9]+\.(js|css)$
+		header @hashed Cache-Control "public, max-age=31536000, immutable"
+		@other not path_regexp -[A-Za-z0-9]+\.(js|css)$
+		header @other Cache-Control "no-cache"
+		try_files {path} /index.html
+		file_server
+	}
+}
