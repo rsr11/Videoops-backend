@@ -1,4 +1,3 @@
-
 package videoops_api.config;
 
 import org.springframework.beans.factory.annotation.Value;
@@ -10,7 +9,7 @@ import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.sqs.SqsClient;
 
 @Configuration
-@Profile({"local", "worker"})
+@Profile({"local", "prod", "worker"})
 public class SqsConfig {
 
     @Bean(destroyMethod = "close")

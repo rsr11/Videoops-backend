@@ -1,4 +1,3 @@
-
 package videoops_api.config;
 
 import org.springframework.beans.factory.annotation.Value;
@@ -11,7 +10,7 @@ import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 
 @Configuration
-@Profile({"local", "worker"})
+@Profile({"local", "prod", "worker"})
 public class S3Config {
 
     // Generate presigned upload URLs

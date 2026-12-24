@@ -7,6 +7,8 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -16,7 +18,7 @@ import videoops_api.plan.PlanCatalog;
 import videoops_api.workspace.OwnedJobDeletionService;
 
 @Configuration(proxyBeanMethods=false)
-@Profile("local & !worker")
+@Profile("(local | prod) & !worker")
 @ConditionalOnProperty(name="videoops.cleanup.enabled",havingValue="true")
 @EnableScheduling
 public class CleanupConfig {
@@ -31,16 +33,19 @@ public class CleanupConfig {
             @Value("${videoops.deployment.local-container:false}") boolean localContainer,
             @Value("${videoops.auth.enabled:false}") boolean auth,
             @Value("${videoops.ownership.enabled:false}") boolean ownership,
-            @Value("${videoops.quota.enabled:false}") boolean quota) {
-        requireSafeDeployment(address,localContainer,auth,ownership,quota);
+            @Value("${videoops.quota.enabled:false}") boolean quota,
+            Environment environment) {
+        boolean production=environment.acceptsProfiles(Profiles.of("prod & !local"));
+        requireSafeDeployment(address,localContainer,production,auth,ownership,quota);
         return new StorageCleanupService(jdbc,s3,tx,bucket,onlyKey,batch,grace,rate,dryRun);
     }
 
-    // Same address rule as AuthSecurityConfig: localhost, or the local container (0.0.0.0 + local-container flag).
-    static void requireSafeDeployment(String address,boolean localContainer,boolean auth,boolean ownership,boolean quota){
-        boolean allowedAddress="127.0.0.1".equals(address) || (localContainer && "0.0.0.0".equals(address));
+    // Same address rule as AuthSecurityConfig: localhost, the local container (0.0.0.0 + local-container flag),
+    // or the production API (prod profile, any address behind the reverse proxy).
+    static void requireSafeDeployment(String address,boolean localContainer,boolean production,boolean auth,boolean ownership,boolean quota){
+        boolean allowedAddress=production || "127.0.0.1".equals(address) || (localContainer && "0.0.0.0".equals(address));
         if(!allowedAddress||!auth||!ownership||!quota)
-            throw new IllegalStateException("Cleanup requires localhost or the local container, with auth, ownership and quota enabled");
+            throw new IllegalStateException("Cleanup requires localhost, the local container or production, with auth, ownership and quota enabled");
     }
 
     @Bean

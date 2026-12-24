@@ -69,7 +69,9 @@ public class AuthSecurityConfig {
         }
         boolean allowedContainer = localContainer && "0.0.0.0".equals(address)
                 && environment.acceptsProfiles(Profiles.of("local & !worker"));
-        if (enabled && !"127.0.0.1".equals(address) && !allowedContainer) {
+        // Production (prod profile, checked by ProductionGuard) runs behind the site's reverse proxy on any address.
+        boolean production = environment.acceptsProfiles(Profiles.of("prod & !local & !worker"));
+        if (enabled && !"127.0.0.1".equals(address) && !allowedContainer && !production) {
             throw new IllegalStateException("Development auth requires server.address=127.0.0.1");
         }
         http.csrf(AbstractHttpConfigurer::disable)
