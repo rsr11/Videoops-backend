@@ -165,6 +165,23 @@ class QuotaIntegrationTest {
     @Test void dailyJobsLimit() throws Exception {
         seed(3,0,0);String key=upload(ta);assertEquals(429,jobStatus(ta,key));verifyNoInteractions(s3);
     }
+    @Test void freeUsersCanQueueAWholeDayOfJobsAtOnce() throws Exception {
+        // Real default plan table (Free: 5 a day, 5 at once). Nothing finishes in between, like a bulk upload.
+        String key=upload(ta); // one video, converted five times
+        var policy=new videoops_api.quota.QuotaService(jdbc,
+            new videoops_api.plan.PlanCatalog(new org.springframework.mock.env.MockEnvironment()),10,5000,200);
+        var tx=new org.springframework.transaction.support.TransactionTemplate(transactions);
+        for(int i=0;i<5;i++){
+            tx.executeWithoutResult(t->policy.reserveJob(a));
+            UUID id=persistence.createJobWithOutbox(new S3ObjectMetadata(key,1024L,
+                "video/mp4","etag",Instant.now()),VideoPreset.VERTICAL,BUCKET).id();
+            jdbc.update("UPDATE render_jobs SET owner_id=? WHERE id=?",a,id);
+        }
+        assertEquals(5,policy.usage(a).activeJobs());
+        // The sixth is stopped by the daily allowance, not by the queue size.
+        var error=assertThrows(videoops_api.api.ApiException.class,()->tx.executeWithoutResult(t->policy.reserveJob(a)));
+        assertEquals("DAILY_JOBS",error.code());
+    }
     @Test void monthlyJobsLimit() {
         // Independent policy with daily > monthly, so this also works on the first day of a month.
         seed(4,0,0);
