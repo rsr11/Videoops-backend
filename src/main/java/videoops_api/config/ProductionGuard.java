@@ -43,6 +43,10 @@ public class ProductionGuard {
                 "videoops.worker.polling.enabled")) {
             if (env.getProperty(off, Boolean.class, false)) problems.add(off + " must be false");
         }
+        if (!"native".equalsIgnoreCase(env.getProperty("server.forward-headers-strategy", "")))
+            problems.add("server.forward-headers-strategy must be native, so rate limits see the real client address");
+        if (env.getProperty("server.tomcat.remoteip.internal-proxies", "").isBlank())
+            problems.add("set server.tomcat.remoteip.internal-proxies to the reverse proxy's addresses");
         if (env.getProperty("videoops.auth.google.client-id", "").isBlank())
             problems.add("set videoops.auth.google.client-id (GOOGLE_CLIENT_ID)");
         if (env.getProperty("videoops.auth.jwt-secret-base64", "").isBlank())

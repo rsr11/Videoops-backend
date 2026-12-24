@@ -13,7 +13,9 @@ class ProductionGuardTest {
             .withProperty("videoops.auth.sessions.enabled", "true").withProperty("videoops.ownership.enabled", "true")
             .withProperty("videoops.quota.enabled", "true")
             .withProperty("videoops.auth.google.client-id", "prod.apps.googleusercontent.com")
-            .withProperty("videoops.auth.jwt-secret-base64", "c2VjcmV0");
+            .withProperty("videoops.auth.jwt-secret-base64", "c2VjcmV0")
+            .withProperty("server.forward-headers-strategy", "native")
+            .withProperty("server.tomcat.remoteip.internal-proxies", "127\\.0\\.0\\.1");
         env.setActiveProfiles("prod");
         return env;
     }
@@ -46,6 +48,11 @@ class ProductionGuardTest {
     @Test void secretsMustBePresent() {
         assertTrue(refused(valid().withProperty("videoops.auth.google.client-id", "")).contains("GOOGLE_CLIENT_ID"));
         assertTrue(refused(valid().withProperty("videoops.auth.jwt-secret-base64", " ")).contains("VIDEOOPS_JWT_SECRET_BASE64"));
+    }
+    @Test void realClientAddressMustComeFromTheTrustedProxy() {
+        assertTrue(refused(valid().withProperty("server.forward-headers-strategy", "none")).contains("must be native"));
+        assertTrue(refused(valid().withProperty("server.forward-headers-strategy", "framework")).contains("must be native"));
+        assertTrue(refused(valid().withProperty("server.tomcat.remoteip.internal-proxies", "")).contains("internal-proxies"));
     }
     @Test void prodCannotBeCombinedWithLocalOrWorker() {
         var local = valid();
