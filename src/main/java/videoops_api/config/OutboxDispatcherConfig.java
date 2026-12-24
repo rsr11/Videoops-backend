@@ -1,4 +1,3 @@
-
 package videoops_api.config;
 
 import org.springframework.beans.factory.annotation.Value;
@@ -13,7 +12,7 @@ import videoops_api.job.OutboxDispatchService;
 
 @Configuration(proxyBeanMethods = false)
 @EnableScheduling
-@Profile("local & !worker")
+@Profile("(local | prod) & !worker")
 @ConditionalOnProperty(
     name = "videoops.outbox.dispatcher.enabled",
     havingValue = "true",

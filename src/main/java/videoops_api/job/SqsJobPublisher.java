@@ -1,4 +1,3 @@
-
 package videoops_api.job;
 
 import org.springframework.beans.factory.annotation.Value;
@@ -13,7 +12,7 @@ import java.util.Objects;
 import java.util.UUID;
 
 @Service
-@Profile("local")
+@Profile("local | prod")
 public class SqsJobPublisher {
 
     private final SqsClient sqsClient;

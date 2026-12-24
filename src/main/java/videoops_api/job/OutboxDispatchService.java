@@ -1,4 +1,3 @@
-
 package videoops_api.job;
 
 import org.springframework.context.annotation.Profile;
@@ -10,7 +9,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 @Service
-@Profile("local")
+@Profile("local | prod")
 public class OutboxDispatchService {
 
     private static final Duration LEASE =
