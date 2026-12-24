@@ -55,6 +55,46 @@ class WorkerPollingLoopTest {
     }
 
     @Test
+    void emptyPollsTouchTheDatabaseOnlyOncePerSweepInterval() throws Exception {
+        long[] now = {0L};
+        loop.nanoClock = () -> now[0];
+        when(receiver.receiveOne()).thenReturn(Optional.empty());
+
+        loop.pollOnce();   // first poll after start-up sweeps
+        now[0] += java.util.concurrent.TimeUnit.MINUTES.toNanos(59);
+        loop.pollOnce();
+        loop.pollOnce();
+        verify(claims, times(1)).failExpiredExhausted();
+
+        now[0] += java.util.concurrent.TimeUnit.MINUTES.toNanos(1);   // an hour after the first sweep
+        loop.pollOnce();
+        verify(claims, times(2)).failExpiredExhausted();
+        verify(claims, never()).recommendedVisibilityDelay(any());
+    }
+
+    @Test
+    void everyMessageSweepsBeforeItIsProcessed() throws Exception {
+        long[] now = {0L};
+        loop.nanoClock = () -> now[0];
+        when(receiver.receiveOne()).thenReturn(Optional.empty(), Optional.of(received));
+        when(processor.process(received)).thenReturn(true);
+
+        loop.pollOnce();   // start-up sweep
+        loop.pollOnce();   // a minute later a message arrives: sweep again, then process
+
+        var order = inOrder(claims, processor);
+        order.verify(claims, times(2)).failExpiredExhausted();
+        order.verify(processor).process(received);
+    }
+
+    @Test
+    void sweepIntervalMustBeSensible() {
+        assertThrows(IllegalStateException.class, () -> loop.configureExpirySweep(59_000L));
+        assertThrows(IllegalStateException.class, () -> loop.configureExpirySweep(86_400_001L));
+        assertDoesNotThrow(() -> loop.configureExpirySweep(600_000L));
+    }
+
+    @Test
     void successfulJobIsNotDeferred() throws Exception {
         when(receiver.receiveOne()).thenReturn(Optional.of(received));
         when(processor.process(received)).thenReturn(true);

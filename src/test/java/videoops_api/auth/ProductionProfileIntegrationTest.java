@@ -33,7 +33,11 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
+import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
+import software.amazon.awssdk.services.sqs.model.SendMessageResponse;
 import videoops_api.cleanup.RetentionCleanupService;
 import videoops_api.cleanup.StorageCleanupService;
 import videoops_api.job.AutomaticOutboxDispatcher;
@@ -41,6 +45,8 @@ import videoops_api.job.CloudJobController;
 import videoops_api.job.S3JobService;
 import videoops_api.job.SqsJobPublisher;
 import videoops_api.storage.S3UploadController;
+import videoops_api.video.VideoPreset;
+import videoops_api.workspace.OwnedJobCreationService;
 import videoops_api.worker.WorkerPollingLoop;
 import videoops_api.worker.WorkerTranscodeService;
 
@@ -56,6 +62,7 @@ import java.util.Objects;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -98,6 +105,7 @@ class ProductionProfileIntegrationTest {
     @Autowired WebApplicationContext web;
     @Autowired @Qualifier("springSecurityFilterChain") Filter security;
     @Autowired JdbcTemplate jdbc;
+    @Autowired OwnedJobCreationService creation;
     MockMvc mvc;
 
     @BeforeEach void setup() throws Exception {
@@ -128,6 +136,41 @@ class ProductionProfileIntegrationTest {
         }
         mvc.perform(post("/api/v1/auth/google/challenge").contentType(MediaType.APPLICATION_JSON).content("{}"))
             .andExpect(status().isForbidden());
+    }
+
+    @Test void aNewJobIsSentToSqsRightAfterItIsSaved() throws Exception {
+        UUID owner = UUID.randomUUID();
+        jdbc.update("INSERT INTO videoops_users(id,email,password_hash) VALUES (?,?,?)",
+            owner, owner + "@example.test", "fixture-not-a-login-hash");
+        String key = "uploads/" + UUID.randomUUID() + ".mp4";
+        jdbc.update("INSERT INTO videoops_uploads(object_key,bucket,owner_id,expected_size_bytes,upload_url_expires_at) "
+            + "VALUES (?,?,?,1024,now() + interval '5 minutes')", key, "videoops-prod-profile-test", owner);
+        when(s3.headObject(any(HeadObjectRequest.class))).thenReturn(HeadObjectResponse.builder()
+            .contentLength(1024L).contentType("video/mp4").eTag("\"source-etag\"").build());
+        when(sqs.sendMessage(any(SendMessageRequest.class))).thenReturn(SendMessageResponse.builder().messageId("message-1").build());
+
+        var job = creation.create(owner, key, VideoPreset.VERTICAL);
+
+        // The backup poll first runs 30 seconds after start-up, so this send can only come from the immediate path.
+        verify(sqs, timeout(5000)).sendMessage(argThat((SendMessageRequest request) ->
+            request.messageBody().contains(job.id().toString())));
+        String status = null;
+        for (long end = System.nanoTime() + 5_000_000_000L; System.nanoTime() < end; Thread.sleep(50)) {
+            status = jdbc.queryForObject("SELECT status FROM job_outbox WHERE job_id=?", String.class, job.id());
+            if ("SENT".equals(status)) break;
+        }
+        assertEquals("SENT", status, "marked as sent, so the backup poll will not send it again");
+    }
+
+    @Test void theOutboxPollIsOnlyABackup() {
+        assertEquals("1800000", context.getEnvironment().getProperty("videoops.outbox.dispatcher.poll-delay-ms"));
+        assertEquals("30000", context.getEnvironment().getProperty("videoops.outbox.dispatcher.initial-delay-ms"));
+    }
+
+    @Test void theHealthCheckDoesNotQueryTheDatabase() throws Exception {
+        assertFalse(context.containsBean("dbHealthContributor"), "a database health check would wake the database");
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/actuator/health"))
+            .andExpect(status().isOk());
     }
 
     @Test void developmentSignInPageIsNotServed() throws Exception {

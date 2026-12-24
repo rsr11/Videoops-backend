@@ -11,6 +11,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import videoops_api.job.CloudJobPersistenceService;
+import videoops_api.job.ImmediateOutboxDispatcher;
 import videoops_api.job.VideoJob;
 import videoops_api.video.VideoPreset;
 import java.util.UUID;
@@ -26,10 +27,13 @@ public class OwnedJobCreationService {
     private final JdbcTemplate jdbc;
     private final String bucket;
     private final ObjectProvider<QuotaService> quota;
+    private final ObjectProvider<ImmediateOutboxDispatcher> immediate;
 
     public OwnedJobCreationService(OwnedStorageService storage, CloudJobPersistenceService persistence,
-            JdbcTemplate jdbc, @Value("${AWS_S3_BUCKET}") String bucket, ObjectProvider<QuotaService> quota) {
+            JdbcTemplate jdbc, @Value("${AWS_S3_BUCKET}") String bucket, ObjectProvider<QuotaService> quota,
+            ObjectProvider<ImmediateOutboxDispatcher> immediate) {
         this.storage = storage; this.persistence = persistence; this.jdbc = jdbc; this.bucket = bucket; this.quota = quota;
+        this.immediate = immediate;
     }
 
     // The existing persistence service must join this transaction (default REQUIRED propagation).
@@ -47,6 +51,8 @@ public class OwnedJobCreationService {
         if (updated != 1) throw new IllegalStateException("Could not assign job ownership");
         // The legacy JPA entity has no owner field. Detach flushed state after the JDBC write.
         em.clear();
+        // Send to SQS once this transaction commits (only where the outbox dispatcher runs).
+        immediate.ifAvailable(dispatcher -> dispatcher.dispatchAfterCommit(job.id()));
         return job;
     }
 }
