@@ -9,9 +9,9 @@ import static org.junit.jupiter.api.Assertions.*;
 class PlanCatalogTest {
     @Test void defaultsMatchTheBetaPlanTable() {
         var plans = new PlanCatalog(new MockEnvironment());
-        assertEquals(new PlanLimits(30, 5, 1, 120, OwnedStorageService.MAX_BYTES, 7), plans.limits(Plan.FREE));
-        assertEquals(new PlanLimits(300, 50, 3, 300, OwnedStorageService.MAX_BYTES, 30), plans.limits(Plan.PRO));
-        assertEquals(new PlanLimits(1500, 200, 5, 600, OwnedStorageService.MAX_BYTES, 90), plans.limits(Plan.AGENCY));
+        assertEquals(new PlanLimits(30, 5, 5, 120, OwnedStorageService.MAX_BYTES, 7), plans.limits(Plan.FREE));
+        assertEquals(new PlanLimits(300, 50, 50, 300, OwnedStorageService.MAX_BYTES, 30), plans.limits(Plan.PRO));
+        assertEquals(new PlanLimits(1500, 200, 200, 600, OwnedStorageService.MAX_BYTES, 90), plans.limits(Plan.AGENCY));
         assertEquals(plans.limits(Plan.FREE), plans.limits(null));
     }
     @Test void everyValueCanBeOverridden() {
@@ -30,6 +30,18 @@ class PlanCatalogTest {
             .withProperty("videoops.plans.agency.max-video-seconds", "3601")));
         assertThrows(IllegalStateException.class, () -> new PlanCatalog(new MockEnvironment()
             .withProperty("videoops.plans.free.retention-days", "0")));
+    }
+    @Test void everyPlanCanQueueItsWholeDailyAllowance() {
+        var plans = new PlanCatalog(new MockEnvironment());
+        for (Plan plan : Plan.values()) {
+            assertEquals(plans.limits(plan).dailyJobs(), plans.limits(plan).activeJobs(), plan.name());
+        }
+    }
+    @Test void activeLimitCannotExceedTheDailyLimit() {
+        assertThrows(IllegalStateException.class, () -> new PlanCatalog(new MockEnvironment()
+            .withProperty("videoops.plans.free.active-jobs", "6")));
+        assertDoesNotThrow(() -> new PlanCatalog(new MockEnvironment()
+            .withProperty("videoops.plans.free.active-jobs", "2")));
     }
     @Test void unknownStoredPlanFallsBackToFree() {
         assertEquals(Plan.FREE, Plan.fromStored(null));

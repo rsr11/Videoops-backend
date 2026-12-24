@@ -19,9 +19,11 @@ public class PlanCatalog {
     private final Map<Plan, PlanLimits> limits = new EnumMap<>(Plan.class);
 
     public PlanCatalog(Environment env) {
-        limits.put(Plan.FREE, read(env, "free", new PlanLimits(30, 5, 1, 120, OwnedStorageService.MAX_BYTES, 7)));
-        limits.put(Plan.PRO, read(env, "pro", new PlanLimits(300, 50, 3, 300, OwnedStorageService.MAX_BYTES, 30)));
-        limits.put(Plan.AGENCY, read(env, "agency", new PlanLimits(1500, 200, 5, 600, OwnedStorageService.MAX_BYTES, 90)));
+        // active-jobs = how many jobs may wait or run at once. It matches the daily limit, so a user can
+        // queue a whole day's allowance in one go (bulk); the worker still converts them one after another.
+        limits.put(Plan.FREE, read(env, "free", new PlanLimits(30, 5, 5, 120, OwnedStorageService.MAX_BYTES, 7)));
+        limits.put(Plan.PRO, read(env, "pro", new PlanLimits(300, 50, 50, 300, OwnedStorageService.MAX_BYTES, 30)));
+        limits.put(Plan.AGENCY, read(env, "agency", new PlanLimits(1500, 200, 200, 600, OwnedStorageService.MAX_BYTES, 90)));
     }
 
     public PlanLimits limits(Plan plan) {
@@ -37,12 +39,12 @@ public class PlanCatalog {
             env.getProperty(p + "max-video-seconds", Integer.class, d.maxVideoSeconds()),
             env.getProperty(p + "max-upload-bytes", Long.class, d.maxUploadBytes()),
             env.getProperty(p + "retention-days", Integer.class, d.retentionDays()));
-        if (l.monthlyJobs() < 1 || l.dailyJobs() < 1 || l.activeJobs() < 1
+        if (l.monthlyJobs() < 1 || l.dailyJobs() < 1 || l.activeJobs() < 1 || l.activeJobs() > l.dailyJobs()
                 || l.maxVideoSeconds() < 1 || l.maxVideoSeconds() > 3600
                 || l.maxUploadBytes() < 1 || l.maxUploadBytes() > OwnedStorageService.MAX_BYTES
                 || l.retentionDays() < 1 || l.retentionDays() > 3650) {
             throw new IllegalStateException("Invalid limits for plan " + name
-                + " (max-upload-bytes may not exceed " + OwnedStorageService.MAX_BYTES + ")");
+                + " (active-jobs may not exceed daily-jobs; max-upload-bytes may not exceed " + OwnedStorageService.MAX_BYTES + ")");
         }
         return l;
     }
