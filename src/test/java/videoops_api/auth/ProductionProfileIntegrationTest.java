@@ -130,6 +130,12 @@ class ProductionProfileIntegrationTest {
             .andExpect(status().isForbidden());
     }
 
+    @Test void developmentSignInPageIsNotServed() throws Exception {
+        int status = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/google-auth-test.html"))
+            .andReturn().getResponse().getStatus();
+        assertTrue(status == 401 || status == 403, "expected 401 or 403, got " + status);
+    }
+
     @Test void productionCookiesAreSecureFromSignInToSignOut() throws Exception {
         var challenge = mvc.perform(post("/api/v1/auth/google/challenge").header("Origin", ORIGIN)
             .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isOk()).andReturn().getResponse();
