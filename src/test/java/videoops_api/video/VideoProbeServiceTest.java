@@ -43,6 +43,16 @@ class VideoProbeServiceTest {
         assertEquals(FailureCode.UNREADABLE_VIDEO, error.code());
     }
 
+    @Test void onlyMp4OrMovIsReadEvenWhenTheNameSaysMp4() throws Exception {
+        Path video = make("video.mp4", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25", "-t", "2", "-pix_fmt", "yuv420p");
+        Path mov = make("clip.mov", "-i", video.toString(), "-c", "copy", "-f", "mov");
+        assertEquals(2.0, probe.durationSeconds(mov), 0.1);
+        // A Matroska file renamed to .mp4: FFmpeg would read it if it chose the format itself.
+        Path matroska = make("matroska.mp4", "-i", video.toString(), "-c", "copy", "-f", "matroska");
+        var error = assertThrows(VideoProcessingException.class, () -> probe.durationSeconds(matroska));
+        assertEquals(FailureCode.UNREADABLE_VIDEO, error.code());
+    }
+
     @Test void parserNeedsAVideoStreamAndAPositiveDuration() throws Exception {
         assertEquals(12.5, VideoProbeService.parse("codec_type=video\nduration=12.500000\n"), 1e-9);
         for (String bad : List.of("duration=12.5\n", "codec_type=video\nduration=N/A\n",
