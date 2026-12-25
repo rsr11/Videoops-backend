@@ -19,7 +19,12 @@ videoops.rajeshwar.in {
 	}
 
 	# The API. Caddy sends the real client address in X-Forwarded-For; the API trusts it only from this network.
+	# Request bodies are JSON of a few KB at most (videos go straight to S3), so anything over 1 MB is refused
+	# here and never reaches the API's memory.
 	handle /api/* {
+		request_body {
+			max_size 1MB
+		}
 		reverse_proxy api:8080
 	}
 

@@ -19,6 +19,9 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
 import org.springframework.http.MediaType;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
@@ -162,9 +165,33 @@ class ProductionProfileIntegrationTest {
         assertEquals("SENT", status, "marked as sent, so the backup poll will not send it again");
     }
 
-    @Test void theOutboxPollIsOnlyABackup() {
-        assertEquals("1800000", context.getEnvironment().getProperty("videoops.outbox.dispatcher.poll-delay-ms"));
+    @Test void backgroundTimersRarelyWakeTheDatabase() {
+        // Each run wakes Neon for at least 5 minutes; every 6 hours keeps idle use to a few compute-hours a month.
+        assertEquals("21600000", context.getEnvironment().getProperty("videoops.outbox.dispatcher.poll-delay-ms"));
         assertEquals("30000", context.getEnvironment().getProperty("videoops.outbox.dispatcher.initial-delay-ms"));
+        assertEquals("21600000", context.getEnvironment().getProperty("videoops.cleanup.poll-delay-ms"));
+    }
+
+    MvcResult signInWithToken(String idToken) throws Exception {
+        return mvc.perform(post("/api/v1/auth/google").header("Origin", ORIGIN).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"idToken\":\"" + idToken + "\",\"nonce\":\"" + "n".repeat(43) + "\"}"))
+            .andExpect(status().isBadRequest()).andReturn();
+    }
+
+    @Test void oversizedJsonIsRefusedWhileItIsRead() throws Exception {
+        int usersBefore = jdbc.queryForObject("SELECT count(*) FROM videoops_users", Integer.class);
+        // 70,000 characters is over the 64 KB text limit: the body is refused while parsing, before it is held in memory.
+        var tooLong = signInWithToken("a".repeat(70_000));
+        assertInstanceOf(HttpMessageNotReadableException.class, tooLong.getResolvedException());
+        // 20,000 characters is under the parsing limit, so the request reaches the normal validation (idToken max 16,384).
+        var invalid = signInWithToken("a".repeat(20_000));
+        assertInstanceOf(MethodArgumentNotValidException.class, invalid.getResolvedException());
+        // A whole document over 1 MB is refused too, even when no single value is long.
+        String padded = "{\"idToken\":\"a\"," + " ".repeat(1_100_000) + "\"nonce\":\"" + "n".repeat(43) + "\"}";
+        var tooBig = mvc.perform(post("/api/v1/auth/google").header("Origin", ORIGIN)
+            .contentType(MediaType.APPLICATION_JSON).content(padded)).andExpect(status().isBadRequest()).andReturn();
+        assertInstanceOf(HttpMessageNotReadableException.class, tooBig.getResolvedException());
+        assertEquals(usersBefore, jdbc.queryForObject("SELECT count(*) FROM videoops_users", Integer.class));
     }
 
     @Test void theHealthCheckDoesNotQueryTheDatabase() throws Exception {

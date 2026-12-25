@@ -1,4 +1,3 @@
-
 package videoops_api.video;
 
 import org.springframework.stereotype.Service;
@@ -7,6 +6,8 @@ import videoops_api.job.FailureCode;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 @Service
@@ -34,10 +35,10 @@ public class VideoConversionService {
         Process process = null;
 
         try {
-            ProcessBuilder builder = new ProcessBuilder(
-                "ffmpeg",
-                "-nostdin",
-                "-y",
+            // The source is read only as a local MP4/MOV file (see VideoProbeService.SOURCE_INPUT_OPTIONS).
+            List<String> command = new ArrayList<>(List.of("ffmpeg", "-nostdin", "-y"));
+            command.addAll(VideoProbeService.SOURCE_INPUT_OPTIONS);
+            command.addAll(List.of(
                 "-i", input.toString(),
                 "-map", "0:v:0",
                 "-map", "0:a:0?",
@@ -49,7 +50,8 @@ public class VideoConversionService {
                 "-c:a", "aac",
                 "-movflags", "+faststart",
                 output.toString()
-            );
+            ));
+            ProcessBuilder builder = new ProcessBuilder(command);
 
             builder.redirectError(logFile.toFile());
             builder.redirectOutput(

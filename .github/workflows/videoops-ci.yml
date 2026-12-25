@@ -48,7 +48,7 @@ jobs:
         shell: bash
         env:
           # Update only if a reviewed test consolidation reduces the suite.
-          MIN_TESTS: '386'
+          MIN_TESTS: '391'
         run: |
           python3 - <<'PY'
           import os

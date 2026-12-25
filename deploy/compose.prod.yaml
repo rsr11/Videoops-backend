@@ -84,6 +84,9 @@ services:
       SPRING_LIFECYCLE_TIMEOUT_PER_SHUTDOWN_PHASE: "540s"
       VIDEOOPS_WORKER_POLLING_ENABLED: "true"
       VIDEOOPS_WORKER_QUEUE_READINESS_ENABLED: "true"
+      # The idle sweep for expired leases wakes the database; every 6 hours instead of every hour (Neon free plan).
+      # Leases are still checked whenever a message arrives.
+      VIDEOOPS_WORKER_EXPIRY_SWEEP_INTERVAL_MS: "21600000"
       JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=25.0 -Djava.io.tmpdir=/tmp"
     # Lets a running conversion finish before the container stops.
     stop_grace_period: 600s
