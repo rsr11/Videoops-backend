@@ -12,6 +12,7 @@ import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.*;
 import videoops_api.job.JobStatus;
 import videoops_api.job.VideoJob;
+import videoops_api.video.CropPosition;
 import videoops_api.video.VideoPreset;
 import java.util.UUID;
 
@@ -39,7 +40,8 @@ public class WorkspaceController {
     @PostMapping("/jobs")
     public ResponseEntity<VideoJob> create(@AuthenticationPrincipal Jwt jwt, @Valid @RequestBody CreateJobRequest request) {
         return ResponseEntity.status(HttpStatus.CREATED).cacheControl(CacheControl.noStore())
-            .body(creation.create(owner(jwt),request.objectKey(),request.preset()));
+            .body(creation.create(owner(jwt),request.objectKey(),request.preset(),
+                CropPosition.orCenter(request.cropPosition())));
     }
     @GetMapping("/jobs")
     public ResponseEntity<OwnedJobQueryService.JobPage> list(@AuthenticationPrincipal Jwt jwt,
@@ -68,5 +70,7 @@ public class WorkspaceController {
     // fileName is optional so older clients that send only { sizeBytes } keep working.
     public record UploadRequest(@NotNull @Min(1) @Max(OwnedStorageService.MAX_BYTES) Long sizeBytes,
                                 @Size(max=1024) String fileName) {}
-    public record CreateJobRequest(@NotBlank @Size(max=512) String objectKey, @NotNull VideoPreset preset) {}
+    // cropPosition is optional (0 = left/top, 50 = centre, 100 = right/bottom); without it the centre is kept.
+    public record CreateJobRequest(@NotBlank @Size(max=512) String objectKey, @NotNull VideoPreset preset,
+                                   @Min(CropPosition.MIN) @Max(CropPosition.MAX) Integer cropPosition) {}
 }

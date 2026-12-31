@@ -91,11 +91,7 @@ public class WorkerJobProcessor {
                     stageFailure = FailureCode.PROCESSING_ERROR;
                     try (WorkerStageTimer timer = new WorkerStageTimer(jobId, "download_convert_validate")) {
                         output = transcoder.transcode(
-    jobId,
-    job.sourceKey(),
-    job.preset(),
-    directory
-);
+                            jobId, job.sourceKey(), job.preset(), job.cropPosition(), directory);
                         timer.success();
                     }
                     lease.assertOwned();

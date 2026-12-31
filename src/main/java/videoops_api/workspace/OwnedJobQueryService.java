@@ -25,7 +25,7 @@ public class OwnedJobQueryService {
     private static final String SELECT = """
         SELECT j.id, j.preset, j.status, j.created_at, j.updated_at,
                j.source_size_bytes, j.output_bucket, j.output_s3_key,
-               j.output_size_bytes, j.worker_attempt_count, j.failure_code,
+               j.output_size_bytes, j.worker_attempt_count, j.failure_code, j.crop_position,
                o.status AS dispatch_status, u.original_file_name, ow.plan
         FROM render_jobs j
         JOIN videoops_users ow ON ow.id = j.owner_id
@@ -98,18 +98,19 @@ public class OwnedJobQueryService {
                 ready ? outputSize : null, ready, rs.getString("original_file_name"),
                 failure == null ? null : failure.name(),
                 failure == null ? null : failure.message(),
-                expiresAt);
+                expiresAt, rs.getInt("crop_position"));
         };
     }
 
     // sourceFileName is null for jobs created before V15 or uploaded without a usable name.
     // failureCode/failureReason are set only when status is FAILED (UNKNOWN for jobs failed before V17).
     // expiresAt: when a finished job's files will be deleted; null while PENDING or PROCESSING.
+    // cropPosition: 0 = left/top, 50 = centre, 100 = right/bottom.
     public record CloudJobResponse(UUID jobId, String preset, JobStatus status,
         String dispatchStatus, int processingAttempts, OffsetDateTime createdAt,
         OffsetDateTime updatedAt, Long sourceSizeBytes, Long outputSizeBytes,
         boolean outputReady, String sourceFileName,
-        String failureCode, String failureReason, OffsetDateTime expiresAt) {}
+        String failureCode, String failureReason, OffsetDateTime expiresAt, int cropPosition) {}
 
     public record JobPage(List<CloudJobResponse> items, int page, int size, boolean hasNext) {}
 }

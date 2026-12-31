@@ -31,6 +31,9 @@ class WorkerTranscodeServiceTest {
     private static final String KEY =
         "uploads/08f140e6-2bb8-4521-b9b4-e7b99abe5c16.mp4";
 
+    // Not the default (50), so a lost position would fail these tests.
+    private static final int CROP = 20;
+
     @TempDir
     Path tempDir;
 
@@ -134,7 +137,8 @@ class WorkerTranscodeServiceTest {
         }).when(converter).convert(
             any(Path.class),
             any(Path.class),
-            eq(VideoPreset.VERTICAL)
+            eq(VideoPreset.VERTICAL),
+            eq(CROP)
         );
 
         Path directory = tempDir.resolve("job-1");
@@ -143,6 +147,7 @@ class WorkerTranscodeServiceTest {
             jobId,
             KEY,
             VideoPreset.VERTICAL,
+            CROP,
             directory
         );
 
@@ -177,7 +182,8 @@ class WorkerTranscodeServiceTest {
         order.verify(converter).convert(
             any(Path.class),
             eq(expectedOutput),
-            eq(VideoPreset.VERTICAL)
+            eq(VideoPreset.VERTICAL),
+            eq(CROP)
         );
 
         order.verify(validator).validate(
@@ -209,7 +215,8 @@ class WorkerTranscodeServiceTest {
         }).when(converter).convert(
             any(Path.class),
             any(Path.class),
-            eq(VideoPreset.VERTICAL)
+            eq(VideoPreset.VERTICAL),
+            eq(CROP)
         );
 
         Path directory = tempDir.resolve("job-2");
@@ -220,6 +227,7 @@ class WorkerTranscodeServiceTest {
                 jobId,
                 KEY,
                 VideoPreset.VERTICAL,
+                CROP,
                 directory
             )
         );
@@ -256,7 +264,8 @@ class WorkerTranscodeServiceTest {
         }).when(converter).convert(
             any(Path.class),
             any(Path.class),
-            eq(VideoPreset.SQUARE)
+            eq(VideoPreset.SQUARE),
+            eq(CROP)
         );
 
         doThrow(new IOException("Invalid video"))
@@ -274,6 +283,7 @@ class WorkerTranscodeServiceTest {
                 jobId,
                 KEY,
                 VideoPreset.SQUARE,
+                CROP,
                 directory
             )
         );
@@ -304,7 +314,7 @@ class WorkerTranscodeServiceTest {
         Path directory = tempDir.resolve("job-download-failure");
 
         assertThrows(IOException.class,
-            () -> service.transcode(jobId, KEY, VideoPreset.VERTICAL, directory));
+            () -> service.transcode(jobId, KEY, VideoPreset.VERTICAL, CROP, directory));
 
         assertFalse(Files.exists(directory.resolve("original.mp4")));
         assertFalse(Files.exists(directory.resolve("rendered.mp4")));
@@ -320,12 +330,12 @@ class WorkerTranscodeServiceTest {
             Files.writeString(output, "partial-output");
             throw new InterruptedException("FFmpeg interrupted");
         }).when(converter).convert(
-            any(Path.class), any(Path.class), eq(VideoPreset.VERTICAL));
+            any(Path.class), any(Path.class), eq(VideoPreset.VERTICAL), eq(CROP));
         Path directory = tempDir.resolve("job-interrupted");
 
         try {
             assertThrows(InterruptedException.class,
-                () -> service.transcode(jobId, KEY, VideoPreset.VERTICAL, directory));
+                () -> service.transcode(jobId, KEY, VideoPreset.VERTICAL, CROP, directory));
             assertTrue(Thread.currentThread().isInterrupted());
         } finally {
             // Avoid leaking the interrupted flag to the JUnit runner.
@@ -349,7 +359,7 @@ class WorkerTranscodeServiceTest {
         when(probe.durationSeconds(any(Path.class))).thenReturn(121.0);
         Path directory = tempDir.resolve("job");
         var error = assertThrows(VideoProcessingException.class,
-            () -> service.transcode(jobId, KEY, VideoPreset.VERTICAL, directory));
+            () -> service.transcode(jobId, KEY, VideoPreset.VERTICAL, CROP, directory));
         assertEquals(FailureCode.VIDEO_TOO_LONG, error.code());
         verifyNoInteractions(converter, validator);
         assertFalse(Files.exists(directory.resolve("original.mp4")));
@@ -360,8 +370,8 @@ class WorkerTranscodeServiceTest {
     void videoAtTheLimitIsAccepted() throws Exception {
         mockDownload();
         when(probe.durationSeconds(any(Path.class))).thenReturn(120.4);
-        service.transcode(jobId, KEY, VideoPreset.VERTICAL, tempDir.resolve("job"));
-        verify(converter).convert(any(Path.class), any(Path.class), eq(VideoPreset.VERTICAL));
+        service.transcode(jobId, KEY, VideoPreset.VERTICAL, CROP, tempDir.resolve("job"));
+        verify(converter).convert(any(Path.class), any(Path.class), eq(VideoPreset.VERTICAL), eq(CROP));
     }
 
     @Test
@@ -370,7 +380,7 @@ class WorkerTranscodeServiceTest {
         when(probe.durationSeconds(any(Path.class)))
             .thenThrow(new VideoProcessingException(FailureCode.UNREADABLE_VIDEO, "Source has no video stream"));
         var error = assertThrows(VideoProcessingException.class,
-            () -> service.transcode(jobId, KEY, VideoPreset.VERTICAL, tempDir.resolve("job")));
+            () -> service.transcode(jobId, KEY, VideoPreset.VERTICAL, CROP, tempDir.resolve("job")));
         assertEquals(FailureCode.UNREADABLE_VIDEO, error.code());
         verifyNoInteractions(converter, validator);
     }
@@ -384,7 +394,7 @@ class WorkerTranscodeServiceTest {
         mockDownload();
         when(probe.durationSeconds(any(Path.class))).thenReturn(200.0);
         when(plans.limitsForJob(jobId)).thenReturn(limits(300));
-        service.transcode(jobId, KEY, VideoPreset.VERTICAL, tempDir.resolve("job"));
-        verify(converter).convert(any(Path.class), any(Path.class), eq(VideoPreset.VERTICAL));
+        service.transcode(jobId, KEY, VideoPreset.VERTICAL, CROP, tempDir.resolve("job"));
+        verify(converter).convert(any(Path.class), any(Path.class), eq(VideoPreset.VERTICAL), eq(CROP));
     }
 }

@@ -19,6 +19,9 @@ import static org.mockito.Mockito.*;
 
 class WorkerJobProcessorTest {
 
+    // Not the default (50), so a lost position would fail these tests.
+    private static final int CROP = 20;
+
     private static final String BUCKET = "videoops-test-bucket";
     private static final String KEY =
         "uploads/08f140e6-2bb8-4521-b9b4-e7b99abe5c16.mp4";
@@ -85,7 +88,8 @@ class WorkerJobProcessorTest {
             VideoPreset.VERTICAL,
             BUCKET,
             KEY,
-            UUID.randomUUID()
+            UUID.randomUUID(),
+            CROP
         );
 
         uploaded = new S3UploadedOutput(
@@ -108,9 +112,10 @@ class WorkerJobProcessorTest {
             eq(jobId),
             eq(KEY),
             eq(VideoPreset.VERTICAL),
+            eq(CROP),
             any(Path.class)
         )).thenAnswer(invocation -> {
-            Path directory = invocation.getArgument(3);
+            Path directory = invocation.getArgument(4);
             Path output = directory.resolve("rendered.mp4");
             Files.writeString(output, "converted-video");
             return output;
@@ -163,6 +168,7 @@ class WorkerJobProcessorTest {
             eq(jobId),
             eq(KEY),
             eq(VideoPreset.VERTICAL),
+            eq(CROP),
             any(Path.class)
         );
         order.verify(leaseHandle).assertOwned();
@@ -214,9 +220,10 @@ class WorkerJobProcessorTest {
             eq(jobId),
             eq(KEY),
             eq(VideoPreset.VERTICAL),
+            eq(CROP),
             any(Path.class)
         )).thenAnswer(invocation -> {
-            Path directory = invocation.getArgument(3);
+            Path directory = invocation.getArgument(4);
             Files.writeString(directory.resolve("original.mp4"), "partial-input");
             Files.writeString(directory.resolve("rendered.mp4"), "partial-output");
             throw new IOException("FFmpeg failed");
@@ -286,7 +293,7 @@ class WorkerJobProcessorTest {
     // ---- Failure codes (feature 2) ----
     private void failTranscodeWith(Exception error) throws Exception {
         when(claims.claim(jobId, eventId)).thenReturn(Optional.of(job));
-        when(transcoder.transcode(eq(jobId), eq(KEY), eq(VideoPreset.VERTICAL), any(Path.class)))
+        when(transcoder.transcode(eq(jobId), eq(KEY), eq(VideoPreset.VERTICAL), eq(CROP), any(Path.class)))
             .thenThrow(error);
     }
 
