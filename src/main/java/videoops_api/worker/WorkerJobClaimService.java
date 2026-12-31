@@ -54,7 +54,7 @@ public class WorkerJobClaimService {
                     AND o.status = 'SENT'
               )
             RETURNING j.id, j.preset, j.source_bucket,
-                      j.source_s3_key, j.worker_claim_token
+                      j.source_s3_key, j.worker_claim_token, j.crop_position
             """;
 
         var rows = jdbcTemplate.query(sql, ps -> {
@@ -68,7 +68,8 @@ public class WorkerJobClaimService {
             VideoPreset.valueOf(rs.getString("preset")),
             rs.getString("source_bucket"),
             rs.getString("source_s3_key"),
-            rs.getObject("worker_claim_token", UUID.class)
+            rs.getObject("worker_claim_token", UUID.class),
+            rs.getInt("crop_position")
         ));
         return rows.stream().findFirst();
     }

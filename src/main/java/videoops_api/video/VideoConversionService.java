@@ -13,19 +13,32 @@ import java.util.concurrent.TimeUnit;
 @Service
 public class VideoConversionService {
 
+    /** Keeps the centre of the frame. */
     public void convert(
             Path input,
             Path output,
             VideoPreset preset
     ) throws IOException, InterruptedException {
+        convert(input, output, preset, CropPosition.CENTER);
+    }
+
+    /** cropPosition: 0 = left/top, 50 = centre, 100 = right/bottom (see CropPosition). */
+    public void convert(
+            Path input,
+            Path output,
+            VideoPreset preset,
+            int cropPosition
+    ) throws IOException, InterruptedException {
+
+        CropPosition.require(cropPosition);
 
         int width = preset.getWidth();
         int height = preset.getHeight();
 
         String filter = String.format(
             "scale=%d:%d:force_original_aspect_ratio=increase," +
-            "crop=%d:%d,setsar=1",
-            width, height, width, height
+            "crop=%d:%d:(in_w-out_w)*%d/100:(in_h-out_h)*%d/100,setsar=1",
+            width, height, width, height, cropPosition, cropPosition
         );
 
         Path logFile = Files.createTempFile(

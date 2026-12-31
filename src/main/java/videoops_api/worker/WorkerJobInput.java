@@ -1,4 +1,3 @@
-
 package videoops_api.worker;
 
 import videoops_api.video.VideoPreset;
@@ -10,5 +9,6 @@ public record WorkerJobInput(
     VideoPreset preset,
     String sourceBucket,
     String sourceKey,
-    UUID claimToken
+    UUID claimToken,
+    int cropPosition
 ) {}

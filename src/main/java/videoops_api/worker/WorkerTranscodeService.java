@@ -1,4 +1,3 @@
-
 package videoops_api.worker;
 
 import org.springframework.context.annotation.Profile;
@@ -50,6 +49,7 @@ public class WorkerTranscodeService {
             UUID jobId,
             String objectKey,
             VideoPreset preset,
+            int cropPosition,
             Path workDirectory
     ) throws IOException, InterruptedException {
 
@@ -101,7 +101,7 @@ public class WorkerTranscodeService {
             try (WorkerStageTimer timer =
                      new WorkerStageTimer(jobId, "ffmpeg_conversion")) {
 
-                converter.convert(input, output, preset);
+                converter.convert(input, output, preset, cropPosition);
                 timer.success();
             }
 
